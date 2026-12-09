@@ -403,6 +403,23 @@ class _DeepEPDispatcherImplBase:
         raise NotImplementedError
 
 
+def _record_current_stream(*items: Any) -> None:
+    """Register comm-stream-allocated outputs with the consuming compute stream.
+
+    When ``allocate_on_comm_stream=True``, PyTorch's caching allocator tracks
+    the returned tensors on DeepEP's communication stream. Recording the
+    consuming compute stream (outside CUDA Graph capture) prevents premature
+    buffer reuse once the comm stream completes ahead of compute kernels
+    reading those tensors.
+    """
+    for item in items:
+        if isinstance(item, torch.Tensor):
+            if item.is_cuda and not torch.cuda.is_current_stream_capturing():
+                item.record_stream(torch.cuda.current_stream(item.device))
+        elif isinstance(item, tuple):
+            _record_current_stream(*item)
+
+
 class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
     def __init__(
         self,
@@ -457,7 +474,9 @@ class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
             num_recv_tokens_per_expert_list,
             event,
         ) = self._dispatch_core(hidden_states, topk_idx, topk_weights, previous_event)
-        event.current_stream_wait() if self.async_finish else ()
+        if self.async_finish:
+            event.current_stream_wait()
+            _record_current_stream(hidden_states, topk_idx, topk_weights)
 
         return (
             hidden_states,
@@ -492,7 +511,7 @@ class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
             self.num_experts,
             previous_event=previous_event,
             async_finish=self.async_finish,
-            allocate_on_comm_stream=previous_event is not None,
+            allocate_on_comm_stream=(previous_event is not None) and self.async_finish,
         )
 
         # In principle ``handle`` should travel alongside the dispatched tokens
@@ -552,7 +571,9 @@ class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
         hidden_states, event = self._combine_core(
             output, previous_event, topk_idx, topk_weights, moe_origin_input
         )
-        event.current_stream_wait() if self.async_finish else ()
+        if self.async_finish:
+            event.current_stream_wait()
+            _record_current_stream(hidden_states)
         self.handle = None
         self.src2dst = None
         return hidden_states
@@ -576,7 +597,8 @@ class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
             "handle": self.handle,
             "async_finish": self.async_finish,
             "previous_event": previous_event,
-            "allocate_on_comm_stream": previous_event is not None,
+            "allocate_on_comm_stream": (previous_event is not None)
+            and self.async_finish,
         }
         if moe_origin_input is not None:
             combine_args.update(

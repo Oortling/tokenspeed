@@ -233,7 +233,7 @@ if _HAS_DEEP_EP_GEMM:
         dispatcher = DeepEPDispatcher(
             config,
             deepep_mode=deepep_mode,
-            async_finish=False,
+            async_finish=True,
             return_recv_hook=True,
             # FP8 on the wire: dispatch returns (fp8 tokens, 1x128 block
             # scales) rather than a single bf16 tensor.
@@ -383,8 +383,10 @@ if _HAS_DEEP_EP_GEMM:
         """Extend-shaped path: permuted expert blocks + contiguous grouped GEMMs."""
         _configure_deep_gemm_pdl(enable_pdl)
         dispatcher.dispatch_a(x, topk_ids, topk_weights, low_latency=False)
-        # Normal-mode dispatch finishes asynchronously, so work queued here
-        # overlaps the transfer rather than waiting behind it.
+        # dispatch_a captured the pre-overlap compute-stream event, so
+        # overlap_fn() queues shared work on the compute stream while
+        # dispatch_b launches DeepEP's normal-mode transfer asynchronously on
+        # the comm stream waiting only on that pre-overlap event.
         if overlap_fn is not None:
             overlap_fn()
         (

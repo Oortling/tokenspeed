@@ -1190,6 +1190,47 @@ def test_glm_moe_deepep_fails_fast_on_target_mismatch_and_warns_on_allowed_opt_o
     assert sum("NextN draft MoE" in m for m in warnings) == 1
 
 
+def test_autotune_cache_key_differentiates_all2all_backend() -> None:
+    """_autotune_cache_key includes all2all_backend so DeepEP and host-EP tactics never collide."""
+    from tokenspeed.runtime.execution.model_executor import _autotune_cache_key
+
+    mapping = Mapping(
+        rank=0,
+        world_size=8,
+        attn_tp_size=8,
+        dense_tp_size=8,
+        moe_tp_size=1,
+        moe_ep_size=8,
+        nprocs_per_node=8,
+    )
+    model_cfg = SimpleNamespace(
+        model_path="glm-5.3",
+        revision=None,
+        hf_config=SimpleNamespace(architectures=["GlmMoeDsaForCausalLM"]),
+        quantization="fp8",
+    )
+
+    def _args(a2a: str) -> SimpleNamespace:
+        return SimpleNamespace(
+            numerics="auto",
+            mapping=mapping,
+            disaggregation_mode="prefill",
+            dtype="bfloat16",
+            moe_backend="deep_gemm",
+            all2all_backend=a2a,
+            attention_backend="dsa",
+            speculative_algorithm=None,
+            speculative_num_draft_tokens=None,
+        )
+
+    key_none = _autotune_cache_key(_args("none"), model_cfg)
+    key_deepep = _autotune_cache_key(_args("deepep"), model_cfg)
+    assert key_none is not None and key_deepep is not None
+    assert key_none["all2all_backend"] == "none"
+    assert key_deepep["all2all_backend"] == "deepep"
+    assert key_none != key_deepep
+
+
 def test_deepep_opt_out_relaxes_deep_gemm_moe_backend_to_auto(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

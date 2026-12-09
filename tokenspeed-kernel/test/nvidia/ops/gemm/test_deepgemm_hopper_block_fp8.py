@@ -332,6 +332,95 @@ class TestHopperDeepGEMMBlockFP8(unittest.TestCase):
         finally:
             Platform._instance = saved
 
+    def test_trtllm_quantize_fp8_normalizes_noncontiguous_inputs(self) -> None:
+        saved = Platform._instance
+        try:
+            Platform.override(_make_platform("nvidia", 9, 0))
+            from tokenspeed_kernel.ops.quantization import quantize_fp8
+            from tokenspeed_kernel.ops.quantization import trtllm as trtllm_quant
+
+            if not trtllm_quant._IS_NVIDIA:
+                self.skipTest("trtllm quantization kernels only register on NVIDIA")
+
+            x_2d_nc = torch.arange(24 * 512, dtype=torch.bfloat16).reshape(24, 512)[
+                :, :256
+            ]
+            self.assertFalse(x_2d_nc.is_contiguous())
+            base_shifted = torch.arange(24 * 256 + 1, dtype=torch.bfloat16)
+            x_2b_shifted = base_shifted[1:].view(24, 256)
+            self.assertTrue(x_2b_shifted.is_contiguous())
+            self.assertEqual(x_2b_shifted.data_ptr() % 4, 2)
+            x_3d_nc = (
+                torch.arange(4 * 6 * 256, dtype=torch.bfloat16)
+                .reshape(4, 6, 256)
+                .transpose(0, 1)
+            )
+            self.assertFalse(x_3d_nc.is_contiguous())
+
+            seen_group: list[torch.Tensor] = []
+
+            def fake_1x128(x, use_ue8m0, *, mn_major=False, tma_aligned=False):
+                self.assertTrue(x.is_contiguous())
+                self.assertEqual(x.data_ptr() % 4, 0)
+                seen_group.append(x)
+                m, n = x.shape
+                return (
+                    torch.zeros((m, n), dtype=torch.uint8).view(torch.float8_e4m3fn),
+                    torch.ones((m, n // 128), dtype=torch.float32),
+                )
+
+            seen_tok: list[torch.Tensor] = []
+
+            def fake_per_tok(x):
+                self.assertTrue(x.is_contiguous())
+                seen_tok.append(x)
+                return (
+                    torch.zeros(x.shape, dtype=torch.uint8).view(torch.float8_e4m3fn),
+                    torch.ones((*x.shape[:-1], 1), dtype=x.dtype),
+                )
+
+            with (
+                mock.patch.object(
+                    trtllm_quant, "fp8_quantize_1x128", side_effect=fake_1x128
+                ),
+                mock.patch.object(
+                    trtllm_quant, "quantize_e4m3_activation", side_effect=fake_per_tok
+                ),
+            ):
+                for inp in (x_2d_nc, x_2b_shifted):
+                    seen_group.clear()
+                    for kw in (
+                        {"solution": "trtllm"},
+                        {"override": "trtllm_quantize_fp8_mn_major"},
+                        {"override": "trtllm_quantize_fp8_mn_major_tma"},
+                    ):
+                        quantize_fp8(
+                            inp,
+                            granularity="token_group",
+                            group_size=128,
+                            scale_encoding="float32",
+                            enable_pdl=False,
+                            **kw,
+                        )
+                    self.assertEqual(len(seen_group), 3)
+                    for seen in seen_group:
+                        self.assertTrue(torch.equal(seen, inp))
+
+                # Direct per-token TRT-LLM quant also normalizes non-contiguous 3D input.
+                q_tok, s_tok = quantize_fp8(
+                    x_3d_nc,
+                    granularity="token",
+                    scale_encoding="float32",
+                    enable_pdl=False,
+                    solution="trtllm",
+                )
+                self.assertEqual(len(seen_tok), 1)
+                self.assertTrue(torch.equal(seen_tok[0], x_3d_nc))
+                self.assertEqual(tuple(q_tok.shape), tuple(x_3d_nc.shape))
+                self.assertEqual(tuple(s_tok.shape), (6, 4, 1))
+        finally:
+            Platform._instance = saved
+
     def test_trtllm_quantize_fp8_mn_major_tma_requires_sm89(self) -> None:
         saved = Platform._instance
         try:

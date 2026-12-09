@@ -50,6 +50,12 @@ def _per_token_group_quant_8bit(
             "trtllm fp8_quantize_1x128 only supports group_size=128, "
             f"got {group_size}"
         )
+    if not x.is_contiguous():
+        x = x.contiguous()
+    elif x.data_ptr() % 4 != 0:
+        # scale_1x128_kernel loads BF16 rows via 4-byte __nv_bfloat162* vectors;
+        # clone contiguous 2-byte-shifted views to avoid cudaErrorMisalignedAddress.
+        x = x.clone()
     return fp8_quantize_1x128(x, use_ue8m0, mn_major=mn_major, tma_aligned=tma_aligned)
 
 
@@ -60,6 +66,8 @@ if _IS_NVIDIA:
     def _per_token_quant_fp8(
         input: torch.Tensor, output: torch.Tensor, scale: torch.Tensor
     ) -> None:
+        if not input.is_contiguous():
+            input = input.contiguous()
         q, s = quantize_e4m3_activation(input)
         output.copy_(q)
         scale.copy_(s.float().squeeze(-1))
@@ -107,6 +115,8 @@ if _IS_NVIDIA:
             # The op's own codes and its scales as FP32 [..., 1]: one launch,
             # no copies into new buffers (the scales are reshaped, or
             # converted only if the op wrote another dtype).
+            if not x.is_contiguous():
+                x = x.contiguous()
             q, scale = quantize_e4m3_activation(x)
             if q.dtype != _FP8_DTYPE:
                 raise ValueError(f"TRT-LLM token FP8 wrote {q.dtype}, not E4M3")

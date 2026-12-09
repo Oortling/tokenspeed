@@ -307,7 +307,7 @@ class Fp8LinearMethod(LinearMethodBase):
         return self._apply_block(layer, x, bias, block_scale, output_dtype, out)
 
     def _apply_block(self, layer, x, bias, block_scale, output_dtype, out):
-        input_2d = x.view(-1, x.shape[-1])
+        input_2d = x.reshape(-1, x.shape[-1])
         output_shape = [*x.shape[:-1], layer.weight.shape[0]]
         output_dtype = output_dtype or x.dtype
         out_2d = out.view(-1, layer.weight.shape[0]) if out is not None else None

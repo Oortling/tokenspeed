@@ -329,9 +329,10 @@ def _config_layer_fields(
     spec = config.component(SoftmaxAttnConfig)
     rows = prefix_granularity
     if isinstance(spec, DSAConfig):
-        return _mla_layer_fields(config, rows, layer_id, occurrence) + (
-            index_k_field(config, rows, layer_id),
-        )
+        fields = _mla_layer_fields(config, rows, layer_id, occurrence)
+        if spec.has_index_k_layer(local_layer_id):
+            fields += (index_k_field(config, rows, layer_id),)
+        return fields
     if isinstance(spec, MSAConfig):
         fields = mha_layer_fields(config, rows, layer_id, occurrence)
         if local_layer_id in spec.sparse_layer_ids:

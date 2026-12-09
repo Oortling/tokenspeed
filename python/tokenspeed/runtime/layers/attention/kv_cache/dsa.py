@@ -133,9 +133,12 @@ class DSATokenToKVPool(MLATokenToKVPool):
         return int(self.arena.kv_page_size)
 
     def get_index_k_buffer(self, layer_id: int) -> torch.Tensor:
+        buffer = self.index_k_buffer[layer_id]
+        if buffer is None:
+            raise ValueError(f"layer {layer_id} has no DSA index-K plane")
         if self.layerwise_load_tracker is not None:
             self.layerwise_load_tracker.wait_for_layer(layer_id)
-        return self.index_k_buffer[layer_id]
+        return buffer
 
     def gather_index_k_rows(
         self, layer_id: int, slots: torch.Tensor, *, index_k_format: str

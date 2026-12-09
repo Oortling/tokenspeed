@@ -33,6 +33,7 @@ from tokenspeed.runtime.layers.attention.configs.mla import MLAConfig
 from tokenspeed.runtime.layers.attention.kernel_page_sizes import (
     DSA_SPARSE_PAGE_SIZE,
 )
+from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import FULL_ATTENTION
 from tokenspeed.runtime.utils.env import global_server_args_dict
 from tokenspeed.runtime.utils.server_args import ServerArgs
 
@@ -220,6 +221,68 @@ def dsa_padded_prefill_replay(
     )
 
 
+def dsa_layer_skips_indexer(hf_config, layer_id: int | None) -> bool:
+    """Whether ``layer_id`` reuses a prior layer's indexer selection and owns
+    no indexer of its own."""
+    if layer_id is None:
+        return False
+    indexer_types = getattr(hf_config, "indexer_types", None)
+    if indexer_types is not None and layer_id < len(indexer_types):
+        return indexer_types[layer_id] in ("S", "shared")
+    pattern = getattr(hf_config, "index_topk_pattern", None)
+    if pattern is not None and layer_id < len(pattern):
+        return pattern[layer_id] in ("S", "shared")
+    freq = int(getattr(hf_config, "index_topk_freq", 1) or 1)
+    if freq <= 1:
+        return False
+    offset = getattr(hf_config, "index_skip_topk_offset", None)
+    if offset is None:
+        return max(layer_id - 1, 0) % freq != 0
+    if offset <= 0:
+        raise ValueError(
+            "index_skip_topk_offset must be positive; offset <= 0 marks "
+            "layer 0 as shared with no prior top-k to reuse"
+        )
+    return max(layer_id - offset + 1, 0) % freq != 0
+
+
+_DSA_CACHE_LAYER_TYPES = frozenset({FULL_ATTENTION, "deepseek_sparse_attention"})
+
+
+def resolve_dsa_index_k_layer_ids(
+    hf_config,
+    *,
+    num_layers: int,
+    is_draft: bool,
+    cache_layer_types: tuple[str, ...] = (),
+) -> frozenset[int] | None:
+    """Local layer ids that own a DSA indexer and require an index-K plane.
+
+    Returns ``None`` when every layer on this model side owns an index-K plane
+    (NextN / draft layers always instantiate their own indexer; models without
+    shared-indexer or non-DSA hybrid layers also return ``None``). Returns a
+    strict subset ``frozenset`` when some layers are non-DSA (e.g.
+    ``"linear_attention"`` / ``"sliding_attention"`` in hybrid models) or reuse
+    an earlier layer's top-k selection (e.g. GLM-5.3's 21 ``"full"`` target
+    layers out of 78).
+    """
+    if is_draft or num_layers <= 0 or hf_config is None:
+        return None
+    kept = frozenset(
+        layer_id
+        for layer_id in range(num_layers)
+        if (
+            not cache_layer_types
+            or layer_id >= len(cache_layer_types)
+            or cache_layer_types[layer_id] in _DSA_CACHE_LAYER_TYPES
+        )
+        and not dsa_layer_skips_indexer(hf_config, layer_id)
+    )
+    if len(kept) == num_layers:
+        return None
+    return kept
+
+
 @dataclass(kw_only=True)
 class DSAConfig(MLAConfig):
     is_dsa: ClassVar[bool] = True
@@ -232,19 +295,80 @@ class DSAConfig(MLAConfig):
     index_kpool: int | None = None
     # The DSA leaf admits breakable prefill graphs (dsa_padded_prefill_replay).
     padded_prefill_replay: bool = False
+    # Local layer ids that own an indexer and store an index-K plane; None means
+    # every layer on this model side stores an index-K plane.
+    index_k_layer_ids: frozenset[int] | None = None
+    # Total attention layers on this model side when index_k_layer_ids is a
+    # strict subset, used to amortize index-K bytes per layer in cache_cell_size.
+    num_index_k_total_layers: int | None = None
 
     def __post_init__(self) -> None:
         # None is a DSA configure-attention hook that named no plane.
         index_k_plane_dtype(self.index_k_format)
         if self.index_topk < 0:
             raise ValueError(f"index_topk must be nonnegative, got {self.index_topk}")
+        if self.index_k_layer_ids is not None:
+            if any(
+                isinstance(layer_id, bool)
+                or not isinstance(layer_id, int)
+                or layer_id < 0
+                for layer_id in self.index_k_layer_ids
+            ):
+                raise ValueError(
+                    "index_k_layer_ids must contain non-negative integer layer ids"
+                )
+        if self.num_index_k_total_layers is not None:
+            if (
+                isinstance(self.num_index_k_total_layers, bool)
+                or not isinstance(self.num_index_k_total_layers, int)
+                or self.num_index_k_total_layers <= 0
+            ):
+                raise ValueError(
+                    "num_index_k_total_layers must be a positive integer, got "
+                    f"{self.num_index_k_total_layers!r}"
+                )
+            if self.index_k_layer_ids is not None and any(
+                layer_id >= self.num_index_k_total_layers
+                for layer_id in self.index_k_layer_ids
+            ):
+                raise ValueError(
+                    "index_k_layer_ids contains a layer id outside "
+                    f"[0, {self.num_index_k_total_layers})"
+                )
+
+    def has_index_k_layer(self, local_layer_id: int) -> bool:
+        """Whether ``local_layer_id`` owns an indexer and needs an index-K plane."""
+        return (
+            self.index_k_layer_ids is None or local_layer_id in self.index_k_layer_ids
+        )
 
     @classmethod
     def _spec_kwargs(
         cls, server_args: ServerArgs, model_config: ModelConfig, is_draft: bool
     ) -> dict:
+        mla_kwargs = super()._spec_kwargs(server_args, model_config, is_draft)
+        hf_text = model_config.hf_text_config
+        mla_config = (
+            hf_text
+            if hf_text is not None and hasattr(hf_text, "kv_lora_rank")
+            else model_config.hf_config
+        )
+        num_layers = int(model_config.num_attention_layers or 0)
+        cache_layer_types = tuple(mla_kwargs["cache_layer_types"])
+        if not cache_layer_types and not is_draft and mla_config is not None:
+            cache_layer_types = tuple(
+                getattr(mla_config, "cache_layer_types", None)
+                or getattr(mla_config, "layer_types", None)
+                or ()
+            )
+        index_k_layer_ids = resolve_dsa_index_k_layer_ids(
+            mla_config,
+            num_layers=num_layers,
+            is_draft=is_draft,
+            cache_layer_types=cache_layer_types,
+        )
         return dict(
-            **super()._spec_kwargs(server_args, model_config, is_draft),
+            **mla_kwargs,
             index_topk=model_config.index_topk,
             index_head_dim=model_config.index_head_dim,
             index_n_heads=model_config.index_n_heads,
@@ -258,6 +382,10 @@ class DSAConfig(MLAConfig):
             index_kpool=getattr(model_config, "index_kpool", None),
             padded_prefill_replay=dsa_padded_prefill_replay(
                 server_args, model_config, is_draft
+            ),
+            index_k_layer_ids=index_k_layer_ids,
+            num_index_k_total_layers=(
+                num_layers if index_k_layer_ids is not None else None
             ),
         )
 
@@ -282,4 +410,13 @@ class DSAConfig(MLAConfig):
 
     def cache_cell_size(self, config: AttnConfig) -> int:
         index_k_cell_size = index_k_row_bytes(self.index_head_dim, self.index_k_format)
+        if (
+            self.index_k_layer_ids is not None
+            and self.num_index_k_total_layers is not None
+        ):
+            index_k_cell_size = (
+                index_k_cell_size * len(self.index_k_layer_ids)
+                + self.num_index_k_total_layers
+                - 1
+            ) // self.num_index_k_total_layers
         return super().cache_cell_size(config) + index_k_cell_size

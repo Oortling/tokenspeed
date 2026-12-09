@@ -39,8 +39,17 @@ from tokenspeed.runtime.layers.attention.kv_cache.base import CachePool
 from tokenspeed.runtime.layers.paged_attention import PagedAttention
 
 
-def _get_tensor_size_bytes(t: torch.Tensor | list[torch.Tensor]):
-    if isinstance(t, list):
+def _get_tensor_size_bytes(
+    t: (
+        torch.Tensor
+        | list[torch.Tensor | None]
+        | tuple[torch.Tensor | None, ...]
+        | None
+    ),
+):
+    if t is None:
+        return 0
+    if isinstance(t, (list, tuple)):
         return sum(_get_tensor_size_bytes(x) for x in t)
     return np.prod(t.shape) * t.dtype.itemsize
 

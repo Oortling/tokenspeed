@@ -193,7 +193,7 @@ class GlmMoeDsaForCausalLMNextN(DeepseekNextNWeights, GlmMoeDsaForCausalLM):
         )
         sizing = (
             report_collective_sizing(ctx, ctx.bs, ctx.global_bs)
-            if ctx.draft_narrowing is not None
+            if (shard is None or ctx.draft_narrowing is not None)
             else nullcontext()
         )
         with sizing:

@@ -1746,6 +1746,137 @@ def test_nextn_forward_scopes_report_collective_sizing_to_draft_narrowing(
     ("tp_batch_invariant", "expect_dense_bi"),
     [("attn+dense", True), ("attn", False), ("none", False)],
 )
+
+
+def test_nextn_forward_aligns_idle_dp_rank_collective_sizing_without_draft_narrowing() -> (
+    None
+):
+    """With dp_lm_head_tp, active & idle DP ranks report global_bs through model AND LogitsProcessor."""
+    global_num_tokens = [8, 0, 0, 0]
+    global_bs = [2, 0, 0, 0]
+    observed_by_rank: dict[int, dict[str, object]] = {}
+    lp_cfg = SimpleNamespace(vocab_size=64, hidden_size=8)
+
+    for rank, own_rows, bs, mode, narrowing, gather_ids in [
+        (0, 8, 2, ForwardMode.DECODE, object(), torch.tensor([3, 7], dtype=torch.long)),
+        (1, 0, 0, ForwardMode.IDLE, None, None),
+    ]:
+        mapping = Mapping(
+            rank=rank,
+            world_size=4,
+            attn_tp_size=1,
+            attn_dp_size=4,
+            attn_head_tp_size=4,
+            lm_head_tp_size=4,
+            dense_tp_size=4,
+            dense_dp_size=1,
+            moe_tp_size=1,
+            moe_ep_size=4,
+            nprocs_per_node=4,
+        )
+        comm = CommManager(
+            mapping=mapping,
+            layer_id=0,
+            is_moe=True,
+            prev_is_moe=True,
+            dense_batch_invariant=False,
+            query_sharded=False,
+        )
+        real_lp = LogitsProcessor(
+            lp_cfg,
+            skip_all_gather=True,
+            do_argmax=True,
+            tp_rank=mapping.lm_head.tp_rank,
+            tp_size=mapping.lm_head.tp_size,
+            tp_group=mapping.lm_head.tp_group,
+            attn_tp_size=mapping.attn.tp_size,
+            dp_lm_head_tp=True,
+        )
+        draft = GlmMoeDsaForCausalLMNextN.__new__(GlmMoeDsaForCausalLMNextN)
+        nn.Module.__init__(draft)
+        draft.mapping = mapping
+        draft.lm_head = object()
+
+        def fake_model(
+            _ids,
+            _pos,
+            ctx_,
+            captured_hidden_states=None,
+            *,
+            _rank=rank,
+            _own_rows=own_rows,
+            _bs=bs,
+            _mapping=mapping,
+            _comm=comm,
+        ):
+            observed_by_rank[_rank] = {
+                "collective_num_tokens": ctx_.collective_num_tokens,
+                "collective_global_num_tokens": list(ctx_.collective_global_num_tokens),
+                "moe_scattered": _comm.moe_tp_ep_group_scattered_num_tokens(ctx_),
+                "head_tp_in": head_tp_row_counts(
+                    ctx_, _mapping, _own_rows, collective=False
+                ),
+                "head_tp_out": head_tp_row_counts(ctx_, _mapping, _bs, collective=True),
+            }
+            return torch.zeros((_bs, 8), dtype=torch.bfloat16), None
+
+        def capture_logits_processor(
+            _ids, h, _lm, meta, *, _rank=rank, _real_lp=real_lp
+        ):
+            observed_by_rank[_rank]["logits_collective_global_num_tokens"] = (
+                None
+                if meta.collective_global_num_tokens is None
+                else list(meta.collective_global_num_tokens)
+            )
+            observed_by_rank[_rank]["lm_head_tp_row_counts"] = (
+                _real_lp._lm_head_tp_row_counts(h, meta)
+            )
+            return h
+
+        draft.model = fake_model
+        draft.logits_processor = capture_logits_processor
+        ctx = ForwardContext(
+            attn_backend=SimpleNamespace(),
+            token_to_kv_pool=SimpleNamespace(),
+            bs=bs,
+            num_extends=0,
+            input_num_tokens=own_rows,
+            forward_mode=mode,
+            output_layout=None,
+            gather_ids=gather_ids,
+            draft_narrowing=narrowing,
+            all_decode_or_idle=True,
+            global_num_tokens=global_num_tokens,
+            global_bs=global_bs,
+            query_shard=None,
+        )
+        out = draft.forward(
+            ctx,
+            torch.zeros(own_rows, dtype=torch.long),
+            torch.zeros(own_rows, dtype=torch.long),
+        )
+        assert tuple(out.shape) == (bs, 8)
+
+    assert observed_by_rank[0] == {
+        "collective_num_tokens": 2,
+        "collective_global_num_tokens": [2, 0, 0, 0],
+        "moe_scattered": [2, 0, 0, 0],
+        "head_tp_in": [8, 0, 0, 0],
+        "head_tp_out": [2, 0, 0, 0],
+        "logits_collective_global_num_tokens": [2, 0, 0, 0],
+        "lm_head_tp_row_counts": [2, 0, 0, 0],
+    }
+    assert observed_by_rank[1] == {
+        "collective_num_tokens": 0,
+        "collective_global_num_tokens": [2, 0, 0, 0],
+        "moe_scattered": [2, 0, 0, 0],
+        "head_tp_in": [8, 0, 0, 0],
+        "head_tp_out": [2, 0, 0, 0],
+        "logits_collective_global_num_tokens": [2, 0, 0, 0],
+        "lm_head_tp_row_counts": [2, 0, 0, 0],
+    }
+
+
 def test_decoder_layer_inherits_dense_batch_invariant_for_attn_plus_dense(
     monkeypatch: pytest.MonkeyPatch,
     tp_batch_invariant: str,

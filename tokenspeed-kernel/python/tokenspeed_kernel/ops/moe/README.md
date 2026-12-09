@@ -168,14 +168,28 @@ through SM107: on SM107 FlashInfer builds `fused_moe_trtllm_sm107`, whose
 MXFP8 x MXFP4 SiTU cubins cover the same tile configurations as SM100's. The
 SwiGLU kernels (`flashinfer_trtllm_mxfp4_moe_apply`) stay on SM100 and SM103.
 
-### Opt-in SM90 block-FP8 grouped MoE
+### SM90 block-FP8 grouped MoE
 
-`prepare_sm90_fp8_moe(mode=...)` prepares a callable before warmup and graph
-capture. Choose `default` for upstream FlashInfer, `expected_m` for the per-call
-hint backport, or `optimized` to also enable expert-tile prefix sums and direct
+`flashinfer_cutlass_fp8_moe_apply` (`solution="flashinfer_cutlass"`) runs
+upstream `flashinfer.cutlass_fused_moe` unchanged for both FP16 and BF16
+activations.
+
+`flashinfer_cutlass_sm90_fp8_moe_apply` (`solution="flashinfer_cutlass_sm90"`,
+registered at `Priority.REFERENCE`, BF16-only) is an explicit opt-in SM90
+backend that prepares the private SM90 `optimized` callable during weight
+preprocessing (`flashinfer_cutlass_sm90_fp8_moe_weights`), passes tile-bucketed
+per-call `expected_m` estimates, and registers `_tokenspeed_warmup` to
+precompile reachable tile buckets before serving. Because selection is explicit,
+missing prerequisites (non-SM90 device, falsy `TRTLLM_DG_ENABLED`, missing
+`nvcc`, unwritable JIT cache, or incompatible FlashInfer sources) raise
+`SM90MoEUnavailableError` instead of falling back silently.
+
+Callers that need custom modes or pipeline stage caps can still invoke
+`prepare_sm90_fp8_moe(mode=...)` directly before warmup and graph capture.
+Choose `default` for upstream FlashInfer, `expected_m` for the per-call hint
+backport, or `optimized` to also enable expert-tile prefix sums and direct
 tile-to-expert lookup. Both private modes accept independent pipeline stage
 caps for FC1 and FC2.
-Existing `moe_plan` selection stays unchanged.
 
 ```python
 from tokenspeed_kernel.ops.moe import prepare_sm90_fp8_moe

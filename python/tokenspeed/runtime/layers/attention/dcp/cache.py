@@ -497,6 +497,7 @@ _FUSED_HISTORY_SAFE_MOE_BACKENDS = frozenset(
         "triton",
         "flashinfer_trtllm",
         "flashinfer_cutlass",
+        "flashinfer_cutlass_sm90",
         "flashinfer_cutedsl",
         "marlin",
     }
@@ -506,6 +507,7 @@ _FUSED_HISTORY_SAFE_MOE_SOLUTIONS = frozenset(
         "triton",
         "flashinfer_trtllm",
         "flashinfer_cutlass",
+        "flashinfer_cutlass_sm90",
         "flashinfer_cutedsl",
         "marlin",
         "torch",

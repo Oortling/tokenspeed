@@ -78,6 +78,7 @@ class MoeBackend(Enum):
     MARLIN = "marlin"
     FLASHINFER_TRTLLM = "flashinfer_trtllm"
     FLASHINFER_CUTLASS = "flashinfer_cutlass"
+    FLASHINFER_CUTLASS_SM90 = "flashinfer_cutlass_sm90"
     FLASHINFER_CUTEDSL = "flashinfer_cutedsl"
     FLASHINFER_CAKE = "flashinfer_cake"
     GLUON_PETIT = "gluon_petit"
@@ -120,6 +121,9 @@ class MoeBackend(Enum):
 
     def is_flashinfer_cutlass(self):
         return self == MoeBackend.FLASHINFER_CUTLASS
+
+    def is_flashinfer_cutlass_sm90(self):
+        return self == MoeBackend.FLASHINFER_CUTLASS_SM90
 
     def is_flashinfer_cutedsl(self):
         return self == MoeBackend.FLASHINFER_CUTEDSL

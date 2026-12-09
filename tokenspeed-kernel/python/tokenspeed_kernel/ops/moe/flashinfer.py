@@ -20,22 +20,34 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import functools
+import logging
 import math
+import os
+import threading
 import warnings
+from collections.abc import Callable
 
 import torch
 import torch.nn.functional as F
-from tokenspeed_kernel.ops.tuning import get_autotune_max_num_tokens, is_autotuning
+from tokenspeed_kernel.ops.tuning import (
+    get_autotune_max_num_tokens,
+    is_autotuning,
+    is_warming_up,
+)
 from tokenspeed_kernel.platform import (
     ArchVersion,
     CapabilityRequirement,
     current_platform,
+    pdl_enabled,
+    prepare_cuda_toolkit_env,
 )
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signatures
 
+logger = logging.getLogger(__name__)
 platform = current_platform()
 
 
@@ -668,6 +680,127 @@ if platform.is_nvidia:
 # FP8 block-scaled experts: CUTLASS (NVIDIA SM90)
 # ===-----------------------------------------------------------------------===#
 
+_SM90_FP8_MOE_UNSET = object()
+_sm90_fp8_moe_lock = threading.Lock()
+_sm90_fp8_moe_callable: Callable | object = _SM90_FP8_MOE_UNSET
+# Tile-aligned expected_m buckets covering every SM90 DeepGEMM SwapAB/non-SwapAB
+# regime while keeping serving-time JIT compilations finite and pre-warmable:
+#   <=16  -> 16   (SwapAB bn=16; small per-expert decode batches)
+#   <=31  -> 31   (SwapAB bn=32; preserves <32 H100 SwapAB & fused-SwiGLU predicate)
+#   ==32  -> 32   (H20 SwapAB 8-stage bn=32; H100 non-SwapAB bm=64)
+#   <=48  -> 48   (H20 SwapAB bn=48; H100 non-SwapAB bm=64)
+#   <=63  -> 63   (H20 SwapAB bn=64; preserves <64 H20 SwapAB threshold)
+#   ==64  -> 64   (non-SwapAB bm=64)
+#   128..1024     (non-SwapAB bm=128; preserves small-G block_n & tma_multicast=2
+#                  without multiplying cubins on 32-local-expert EP8 configs)
+_SM90_FP8_MOE_EXPECTED_M_BUCKETS: tuple[int, ...] = (
+    16,
+    31,
+    32,
+    48,
+    63,
+    64,
+    128,
+    256,
+    512,
+    1024,
+)
+_sm90_fp8_moe_warmed_buckets: set[tuple] = set()
+
+
+def _is_env_falsy(value: str | None) -> bool:
+    return value is not None and value.strip().lower() in {"0", "false", "no", "off"}
+
+
+def _sm90_fp8_moe_expected_m(
+    *,
+    num_tokens: int,
+    top_k: int,
+    num_local_experts: int,
+    ep_size: int,
+) -> int:
+    """Estimate tile-bucketed per-expert tokens for SM90 FlashInfer FP8 grouped GEMMs.
+
+    Upstream FlashInfer 0.7.6 defaults ``expected_m`` to the total token count,
+    disabling SM90 SwapAB tiles once ``M >= 64`` (32 on H100/H200) even when
+    each expert receives only a handful of tokens. Account for global experts
+    across the EP group and snap to ``_SM90_FP8_MOE_EXPECTED_M_BUCKETS`` so
+    decode stays on SwapAB, prefill uses non-SwapAB, and the JIT cubin set is
+    small and fully warmable before serving.
+    """
+    total_experts = max(1, int(num_local_experts) * max(1, int(ep_size)))
+    raw_m = max(1, (int(num_tokens) * int(top_k) + total_experts - 1) // total_experts)
+    for bucket in _SM90_FP8_MOE_EXPECTED_M_BUCKETS:
+        if raw_m <= bucket:
+            return bucket
+    return _SM90_FP8_MOE_EXPECTED_M_BUCKETS[-1]
+
+
+def _get_sm90_fp8_moe(device: torch.device | None = None) -> Callable:
+    """Lazily prepare the private SM90 optimized FlashInfer MoE callable.
+
+    Raises ``SM90MoEUnavailableError`` explicitly when DeepGEMM is disabled via
+    ``TRTLLM_DG_ENABLED``, when not running on an NVIDIA SM90 CUDA device, when
+    cold initialization is attempted inside CUDA graph capture, or when the
+    source-versioned FlashInfer 0.7.6 JIT build is unavailable.
+    """
+    global _sm90_fp8_moe_callable
+    from tokenspeed_kernel.thirdparty.flashinfer.sm90_moe import (
+        SM90MoEUnavailableError,
+    )
+
+    if _is_env_falsy(os.environ.get("TRTLLM_DG_ENABLED")):
+        raise SM90MoEUnavailableError(
+            "flashinfer_cutlass_sm90 requires DeepGEMM (TRTLLM_DG_ENABLED is disabled)"
+        )
+    fn = _sm90_fp8_moe_callable
+    if fn is not _SM90_FP8_MOE_UNSET:
+        return fn
+    with _sm90_fp8_moe_lock:
+        fn = _sm90_fp8_moe_callable
+        if fn is not _SM90_FP8_MOE_UNSET:
+            return fn
+        cur_platform = current_platform()
+        cap_device = device if device is not None and device.type == "cuda" else None
+        if (
+            not cur_platform.is_nvidia
+            or cur_platform.arch_version != ArchVersion(9, 0)
+            or not torch.cuda.is_available()
+            or torch.cuda.get_device_capability(cap_device) != (9, 0)
+        ):
+            raise SM90MoEUnavailableError(
+                "flashinfer_cutlass_sm90 requires an NVIDIA SM90 CUDA device"
+            )
+        # Bind cap_device so capture detection and FlashInfer's ambient device
+        # checks query the target GPU rather than the process default device.
+        device_ctx = (
+            torch.cuda.device(cap_device)
+            if cap_device is not None
+            else contextlib.nullcontext()
+        )
+        with device_ctx:
+            if torch.cuda.is_current_stream_capturing():
+                raise SM90MoEUnavailableError(
+                    "flashinfer_cutlass_sm90 must be initialized before CUDA graph capture"
+                )
+            try:
+                prepare_cuda_toolkit_env()
+                from tokenspeed_kernel.ops.moe import prepare_sm90_fp8_moe
+
+                fn = prepare_sm90_fp8_moe(mode="optimized")
+            except SM90MoEUnavailableError:
+                raise
+            except (ImportError, ValueError) as exc:
+                raise SM90MoEUnavailableError(
+                    f"SM90 optimized FlashInfer MoE is unavailable: {exc}"
+                ) from exc
+        logger.info(
+            "Prepared SM90 FlashInfer optimized FP8 block-scale MoE "
+            "(per-call expected_m enabled)"
+        )
+        _sm90_fp8_moe_callable = fn
+        return fn
+
 
 if platform.is_nvidia:
     from flashinfer import ActivationType, cutlass_fused_moe
@@ -717,37 +850,40 @@ if platform.is_nvidia:
             )
         return None
 
+    _SM90_CUTLASS_FP8_MOE_CAPABILITY = CapabilityRequirement(
+        vendors=frozenset({"nvidia"}),
+        min_arch_version=ArchVersion(9, 0),
+        # FlashInfer runs block-scaled FP8 in the CUTLASS fused MoE on SM90 only.
+        max_arch_version=ArchVersion(9, 0),
+    )
+    _SM90_CUTLASS_FP8_MOE_TRAITS = {
+        "weight_dtype": frozenset({"fp8"}),
+        # The kernel invokes ActivationType.Swiglu (gated SiLU); accept both
+        # names so DeepSeek-V4 (activation="swiglu") selects this path.
+        "activation": frozenset({"silu", "swiglu"}),
+        "routing_mode": frozenset({"precomputed_topk"}),
+        "supports_deferred_finalize": frozenset({False}),
+        "supports_ep": frozenset({True}),
+        "supports_all_to_all_ep": frozenset({False}),
+        "ispp_alignment": frozenset({1}),
+        "internal_activation_dtype": frozenset({"input"}),
+        "fp8_scale_block_shape": frozenset({(128, 128)}),
+        "supports_bias": frozenset({False}),
+    }
+
     @register_kernel(
         "moe",
         "apply",
         name="flashinfer_cutlass_fp8_moe_apply",
         solution="flashinfer_cutlass",
         weight_preprocessor=flashinfer_cutlass_fp8_moe_weights,
-        capability=CapabilityRequirement(
-            vendors=frozenset({"nvidia"}),
-            min_arch_version=ArchVersion(9, 0),
-            # FlashInfer runs block-scaled FP8 in the CUTLASS fused MoE on SM90 only.
-            max_arch_version=ArchVersion(9, 0),
-        ),
+        capability=_SM90_CUTLASS_FP8_MOE_CAPABILITY,
         signatures=format_signatures(
             "x",
             "dense",
             {torch.float16, torch.bfloat16},
         ),
-        traits={
-            "weight_dtype": frozenset({"fp8"}),
-            # The kernel invokes ActivationType.Swiglu (gated SiLU); accept both
-            # names so DeepSeek-V4 (activation="swiglu") selects this path.
-            "activation": frozenset({"silu", "swiglu"}),
-            "routing_mode": frozenset({"precomputed_topk"}),
-            "supports_deferred_finalize": frozenset({False}),
-            "supports_ep": frozenset({True}),
-            "supports_all_to_all_ep": frozenset({False}),
-            "ispp_alignment": frozenset({1}),
-            "internal_activation_dtype": frozenset({"input"}),
-            "fp8_scale_block_shape": frozenset({(128, 128)}),
-            "supports_bias": frozenset({False}),
-        },
+        traits=_SM90_CUTLASS_FP8_MOE_TRAITS,
         priority=Priority.PERFORMANT,
     )
     def flashinfer_cutlass_fp8_moe_apply(
@@ -762,6 +898,8 @@ if platform.is_nvidia:
         do_finalize: bool = True,
         enable_pdl: bool = False,
     ):
+        if x.shape[0] == 0:
+            return torch.empty((0, x.shape[1]), dtype=x.dtype, device=x.device)
         if topk_weights is None or topk_ids is None:
             scores = torch.softmax(router_logits.float(), dim=-1)
             topk_weights, topk_ids = torch.topk(
@@ -799,6 +937,234 @@ if platform.is_nvidia:
             use_deepseek_fp8_block_scale=True,
             enable_pdl=enable_pdl,
         )[0]
+
+    def flashinfer_cutlass_sm90_fp8_moe_weights(plan: dict, w: torch.nn.Module):
+        flashinfer_cutlass_fp8_moe_weights(plan, w)
+        if w.w13_weight.is_cuda:
+            # Materialize the private SM90 module once at weight load, before
+            # warmup and CUDA graph capture.
+            _get_sm90_fp8_moe(w.w13_weight.device)
+        return None
+
+    @register_kernel(
+        "moe",
+        "apply",
+        name="flashinfer_cutlass_sm90_fp8_moe_apply",
+        solution="flashinfer_cutlass_sm90",
+        weight_preprocessor=flashinfer_cutlass_sm90_fp8_moe_weights,
+        capability=_SM90_CUTLASS_FP8_MOE_CAPABILITY,
+        signatures=format_signatures(
+            "x",
+            "dense",
+            {torch.bfloat16},
+        ),
+        traits=_SM90_CUTLASS_FP8_MOE_TRAITS,
+        # Opt-in only: selected when the caller explicitly requests
+        # solution="flashinfer_cutlass_sm90" (below flashinfer_cutlass).
+        priority=Priority.REFERENCE,
+    )
+    def flashinfer_cutlass_sm90_fp8_moe_apply(
+        plan: dict,
+        x: torch.Tensor,
+        w: torch.nn.Module,
+        router_logits: torch.Tensor,
+        topk_weights: torch.Tensor | None = None,
+        topk_ids: torch.Tensor | None = None,
+        num_tokens_global: int | None = None,
+        max_num_tokens_per_gpu: int | None = None,
+        do_finalize: bool = True,
+        enable_pdl: bool = False,
+    ):
+        if x.dtype != torch.bfloat16:
+            raise ValueError(
+                f"flashinfer_cutlass_sm90_fp8_moe_apply requires bfloat16 activations, "
+                f"got {x.dtype}"
+            )
+        if x.shape[0] == 0:
+            return torch.empty((0, x.shape[1]), dtype=x.dtype, device=x.device)
+        if topk_weights is None or topk_ids is None:
+            scores = torch.softmax(router_logits.float(), dim=-1)
+            topk_weights, topk_ids = torch.topk(
+                scores, k=getattr(w, "top_k"), dim=-1, sorted=False
+            )
+            topk_weights = topk_weights / topk_weights.sum(dim=-1, keepdim=True)
+        topk_weights = topk_weights.to(torch.float32)
+        output = torch.empty(x.shape[0], x.shape[1], dtype=x.dtype, device=x.device)
+        swiglu_alpha = getattr(w, "swiglu_alpha_t", None)
+        swiglu_beta = getattr(w, "swiglu_beta_t", None)
+        swiglu_limit = getattr(w, "swiglu_limit_t", None)
+        if swiglu_alpha is None and swiglu_beta is None and swiglu_limit is None:
+            activation_type = ActivationType.Swiglu
+        else:
+            activation_type = ActivationType.SwigluBias
+        ep_size = int(getattr(w, "ep_size", 1))
+        moe_fn = _get_sm90_fp8_moe(x.device)
+        if (
+            x.is_cuda
+            and is_warming_up()
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            _flashinfer_cutlass_sm90_fp8_moe_warmup(
+                {
+                    "warmup_max_num_tokens": max(
+                        int(x.shape[0]), get_autotune_max_num_tokens()
+                    ),
+                    "enable_pdl": enable_pdl,
+                },
+                w,
+            )
+        expected_m = _sm90_fp8_moe_expected_m(
+            num_tokens=int(x.shape[0]),
+            top_k=int(topk_ids.shape[1]),
+            num_local_experts=int(w.w13_weight.shape[0]),
+            ep_size=ep_size,
+        )
+        return moe_fn(
+            output=output,
+            input=x,
+            token_selected_experts=topk_ids.to(torch.int),
+            token_final_scales=topk_weights,
+            fc1_expert_weights=w.w13_weight,
+            fc2_expert_weights=w.w2_weight,
+            output_dtype=x.dtype,
+            input_sf=None,
+            quant_scales=[w.w13_weight_scale_inv, w.w2_weight_scale_inv],
+            ep_size=ep_size,
+            ep_rank=getattr(w, "ep_rank", 0),
+            tp_size=getattr(w, "tp_size", 1),
+            tp_rank=getattr(w, "tp_rank", 0),
+            tune_max_num_tokens=get_autotune_max_num_tokens(),
+            activation_type=activation_type,
+            swiglu_alpha=swiglu_alpha,
+            swiglu_beta=swiglu_beta,
+            swiglu_limit=swiglu_limit,
+            use_deepseek_fp8_block_scale=True,
+            enable_pdl=enable_pdl,
+            expected_m=expected_m,
+        )[0]
+
+    def _flashinfer_cutlass_sm90_fp8_moe_warmup(plan: dict, w: torch.nn.Module) -> None:
+        """Pre-compile reachable SM90 expected_m DeepGEMM buckets before serving."""
+        if not w.w13_weight.is_cuda:
+            return
+        device = w.w13_weight.device
+        moe_fn = _get_sm90_fp8_moe(device)
+        num_local_experts = int(w.w13_weight.shape[0])
+        inter_size = int(w.w13_weight.shape[1]) // 2
+        hidden_size = int(w.w13_weight.shape[2])
+        ep_size = int(getattr(w, "ep_size", 1))
+        ep_rank = int(getattr(w, "ep_rank", 0))
+        tp_size = int(getattr(w, "tp_size", 1))
+        tp_rank = int(getattr(w, "tp_rank", 0))
+        top_k = max(1, int(getattr(w, "top_k", 1)))
+        tune_max = get_autotune_max_num_tokens()
+        max_tokens = max(1, int(plan.get("warmup_max_num_tokens") or tune_max))
+        enable_pdl = bool(plan["enable_pdl"]) if "enable_pdl" in plan else pdl_enabled()
+        swiglu_alpha = getattr(w, "swiglu_alpha_t", None)
+        swiglu_beta = getattr(w, "swiglu_beta_t", None)
+        swiglu_limit = getattr(w, "swiglu_limit_t", None)
+        if swiglu_alpha is None and swiglu_beta is None and swiglu_limit is None:
+            activation_type = ActivationType.Swiglu
+        else:
+            activation_type = ActivationType.SwigluBias
+        max_bucket = _sm90_fp8_moe_expected_m(
+            num_tokens=max_tokens,
+            top_k=top_k,
+            num_local_experts=num_local_experts,
+            ep_size=ep_size,
+        )
+        # For the fused SM90 SwiGLU shape (H=512, I=1024), num_rows <= 256 uses
+        # the fused paired kernel while num_rows > 256 uses the unfused SwapAB
+        # kernel; warm both when max_tokens > 256 and bucket < 32.
+        fused_swiglu_shape = (
+            activation_type == ActivationType.Swiglu
+            and hidden_size == 512
+            and inter_size == 1024
+        )
+        pending: list[tuple[int, int]] = []
+        for bucket in _SM90_FP8_MOE_EXPECTED_M_BUCKETS:
+            if bucket > max_bucket:
+                continue
+            row_variants = (
+                (1, 257)
+                if fused_swiglu_shape and max_tokens > 256 and bucket < 32
+                else (1,)
+            )
+            for num_rows in row_variants:
+                cache_key = (
+                    device,
+                    tuple(w.w13_weight.shape),
+                    tuple(w.w2_weight.shape),
+                    activation_type,
+                    enable_pdl,
+                    bucket,
+                    num_rows,
+                )
+                if cache_key not in _sm90_fp8_moe_warmed_buckets:
+                    pending.append((bucket, num_rows))
+        if not pending:
+            return
+        max_warm_rows = max(num_rows for _, num_rows in pending)
+        x_buf = torch.zeros(
+            (max_warm_rows, hidden_size), dtype=torch.bfloat16, device=device
+        )
+        out_buf = torch.empty_like(x_buf)
+        # Generate distinct global expert IDs per warmup row even when
+        # num_local_experts < top_k (high-EP or small-expert configurations).
+        total_experts = max(top_k, num_local_experts * max(1, ep_size))
+        ids_row = (
+            (
+                torch.arange(top_k, dtype=torch.int32, device=device)
+                + ep_rank * num_local_experts
+            )
+            % total_experts
+        ).view(1, top_k)
+        ids_buf = ids_row.expand(max_warm_rows, top_k).contiguous()
+        weights_buf = torch.full(
+            (max_warm_rows, top_k), 1.0 / top_k, dtype=torch.float32, device=device
+        )
+        for bucket, num_rows in pending:
+            moe_fn(
+                output=out_buf[:num_rows],
+                input=x_buf[:num_rows],
+                token_selected_experts=ids_buf[:num_rows],
+                token_final_scales=weights_buf[:num_rows],
+                fc1_expert_weights=w.w13_weight,
+                fc2_expert_weights=w.w2_weight,
+                output_dtype=x_buf.dtype,
+                input_sf=None,
+                quant_scales=[w.w13_weight_scale_inv, w.w2_weight_scale_inv],
+                ep_size=ep_size,
+                ep_rank=ep_rank,
+                tp_size=tp_size,
+                tp_rank=tp_rank,
+                tune_max_num_tokens=tune_max,
+                activation_type=activation_type,
+                swiglu_alpha=swiglu_alpha,
+                swiglu_beta=swiglu_beta,
+                swiglu_limit=swiglu_limit,
+                use_deepseek_fp8_block_scale=True,
+                enable_pdl=enable_pdl,
+                expected_m=bucket,
+                # DeepSeek FP8 block-scale ignores profile_ids in C++ (setRunnerProfiles);
+                # passing [-1, -1] bypasses AutoTuner.choose_one collective sync during warmup.
+                profile_ids=[-1, -1],
+            )
+            _sm90_fp8_moe_warmed_buckets.add(
+                (
+                    device,
+                    tuple(w.w13_weight.shape),
+                    tuple(w.w2_weight.shape),
+                    activation_type,
+                    enable_pdl,
+                    bucket,
+                    num_rows,
+                )
+            )
+
+    flashinfer_cutlass_sm90_fp8_moe_apply._tokenspeed_warmup = (  # type: ignore[attr-defined]
+        _flashinfer_cutlass_sm90_fp8_moe_warmup
+    )
 
 
 # ===-----------------------------------------------------------------------===#

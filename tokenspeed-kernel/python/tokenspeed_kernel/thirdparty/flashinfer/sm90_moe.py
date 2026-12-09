@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 import ast
+import errno
 import functools
 import hashlib
 import json
@@ -41,6 +42,46 @@ MoEMode = Literal["default", "expected_m", "optimized"]
 _PATCH = Path(__file__).with_name("sm90_moe.patch")
 _HUNK = re.compile(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 _ENTRYPOINT_LOCK = threading.Lock()
+
+
+class SM90MoEUnavailableError(RuntimeError):
+    """Deterministic environment incompatibility for the private SM90 MoE build."""
+
+
+def _nvcc_available() -> bool:
+    """Return whether nvcc is reachable via PATH, CUDA_HOME, CUDA_PATH, or /usr/local/cuda."""
+    if shutil.which("nvcc") is not None:
+        return True
+    for candidate in (
+        os.environ.get("CUDA_HOME"),
+        os.environ.get("CUDA_PATH"),
+        "/usr/local/cuda",
+    ):
+        if candidate and (Path(candidate).expanduser() / "bin" / "nvcc").is_file():
+            return True
+    return False
+
+
+def _raise_if_unwritable_cache_error(path: Path, exc: OSError) -> None:
+    """Convert deterministic read-only or permission errors to SM90MoEUnavailableError."""
+    if isinstance(exc, PermissionError) or exc.errno in (
+        errno.EACCES,
+        errno.EPERM,
+        errno.EROFS,
+    ):
+        raise SM90MoEUnavailableError(
+            f"Private SM90 MoE cache directory is not writable: {path} ({exc})"
+        ) from exc
+
+
+def _cutlass_instantiations_lock(gen_src_dir: Path) -> FileLock:
+    """Cross-process lock serializing shared CUTLASS SM90 codegen and build."""
+    try:
+        gen_src_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        _raise_if_unwritable_cache_error(gen_src_dir, exc)
+        raise
+    return FileLock(str(gen_src_dir / "cutlass_instantiations_90.lock"))
 
 
 def _replace_once(source: str, old: str, new: str) -> str:
@@ -115,7 +156,7 @@ def _patched_files(package: Path, csrc: Path) -> dict[str, str]:
         index = re.search(r"^index ([0-9a-f]{40})\.\.", section, re.MULTILINE)
         blob = hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest()
         if index is None or index[1] != blob:
-            raise RuntimeError(
+            raise SM90MoEUnavailableError(
                 f"Unsupported FlashInfer source for SM90 MoE: {relative}"
             )
         patched[relative] = _apply_patch(data.decode(), section)
@@ -169,25 +210,29 @@ def _source_tree(
     patched[compiler] = re.sub(
         r"\b(get|set)JitIncludeDirs\b", rf"\1JitIncludeDirs_{tag}", patched[compiler]
     )
-    directory.mkdir(parents=True, exist_ok=True)
-    with FileLock(str(directory / "source.lock")):
-        marker = directory / "ready"
-        if marker.exists():
-            if marker.read_text() != tag or any(
-                not (directory / name).is_file()
-                or (directory / name).read_text() != text
-                for name, text in patched.items()
-            ):
-                raise RuntimeError(f"SM90 MoE source-cache mismatch: {directory}")
-        else:
-            # Copy the source tree so quoted includes resolve to patched siblings.
-            # Only one copy is needed across ranks and both private module modes.
-            shutil.copytree(csrc, directory / "csrc", dirs_exist_ok=True)
-            for name, text in patched.items():
-                target = directory / name
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_text(text)
-            marker.write_text(tag)
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        with FileLock(str(directory / "source.lock")):
+            marker = directory / "ready"
+            if marker.exists():
+                if marker.read_text() != tag or any(
+                    not (directory / name).is_file()
+                    or (directory / name).read_text() != text
+                    for name, text in patched.items()
+                ):
+                    raise RuntimeError(f"SM90 MoE source-cache mismatch: {directory}")
+            else:
+                # Copy the source tree so quoted includes resolve to patched siblings.
+                # Only one copy is needed across ranks and both private module modes.
+                shutil.copytree(csrc, directory / "csrc", dirs_exist_ok=True)
+                for name, text in patched.items():
+                    target = directory / name
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text(text)
+                marker.write_text(tag)
+    except OSError as exc:
+        _raise_if_unwritable_cache_error(directory, exc)
+        raise
     return directory, tag
 
 
@@ -244,15 +289,21 @@ def _private_entrypoint(
     from flashinfer.jit.cpp_ext import is_cuda_version_at_least
 
     if flashinfer.__version__ != "0.7.6":
-        raise RuntimeError(
+        raise SM90MoEUnavailableError(
             f"SM90 MoE patch requires FlashInfer 0.7.6, got {flashinfer.__version__}; "
             "use mode='default' for the installed implementation"
         )
     if os.environ.get("FLASHINFER_DISABLE_JIT"):
-        raise RuntimeError("Private SM90 MoE modes require FlashInfer JIT compilation")
+        raise SM90MoEUnavailableError(
+            "Private SM90 MoE modes require FlashInfer JIT compilation"
+        )
     if not is_cuda_version_at_least("12.8"):
-        raise RuntimeError(
+        raise SM90MoEUnavailableError(
             "Private SM90 block-FP8 MoE modes require CUDA 12.8 or newer"
+        )
+    if not _nvcc_available():
+        raise SM90MoEUnavailableError(
+            "Private SM90 MoE modes require nvcc on PATH or CUDA_HOME"
         )
     package = Path(flashinfer.__file__).parent
     directory, tag = _source_tree(
@@ -344,11 +395,43 @@ def _private_entrypoint(
     )
     # Materialize the module during initialization, before any graph capture.
     factory = namespace["get_cutlass_fused_moe_module"]
+    loaded_modules: dict[tuple, object] = {}
+    load_lock = threading.Lock()
 
-    def sm90_module(backend, *args, **kwargs):
+    def sm90_module(
+        backend,
+        use_fast_build: bool = False,
+        *,
+        enable_sm90_moe_optimizations: bool = False,
+    ):
         if backend != "90":
             raise ValueError("Private SM90 MoE modes require the SM90 backend")
-        return factory(backend, *args, **kwargs)
+        fast = bool(use_fast_build)
+        opt = bool(enable_sm90_moe_optimizations)
+        key = (fast, opt)
+        module = loaded_modules.get(key)
+        if module is not None:
+            return module
+        with load_lock:
+            module = loaded_modules.get(key)
+            if module is not None:
+                return module
+            # FlashInfer generates shared cutlass_instantiations/90/*.generated.cu
+            # outside JitSpec.build_and_load()'s FileLock; serialize codegen + build
+            # across co-located ranks to prevent non-atomic truncation races.
+            try:
+                lock = _cutlass_instantiations_lock(jit_env.FLASHINFER_GEN_SRC_DIR)
+                with lock:
+                    module = factory(
+                        backend,
+                        fast,
+                        enable_sm90_moe_optimizations=opt,
+                    )
+            except OSError as exc:
+                _raise_if_unwritable_cache_error(jit_env.FLASHINFER_GEN_SRC_DIR, exc)
+                raise
+            loaded_modules[key] = module
+            return module
 
     namespace["get_cutlass_fused_moe_module"] = sm90_module
     sm90_module("90", enable_sm90_moe_optimizations=optimized)

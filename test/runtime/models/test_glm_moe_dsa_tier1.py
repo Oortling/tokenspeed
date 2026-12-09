@@ -119,6 +119,175 @@ def _make_attention(
     )
 
 
+def _make_nextn_model(hidden_size: int = 4) -> tuple[GlmMoeDsaModelNextN, dict]:
+    """Build a CPU-runnable GlmMoeDsaModelNextN stub with call tracking."""
+    model = GlmMoeDsaModelNextN.__new__(GlmMoeDsaModelNextN)
+    nn.Module.__init__(model)
+
+    calls: dict = {
+        "embed_tokens": 0,
+        "enorm": 0,
+        "hnorm": 0,
+        "eh_proj_inputs": [],
+        "decoder_inputs": [],
+        "final_norm": 0,
+    }
+
+    embed = nn.Embedding(8, hidden_size)
+    with torch.no_grad():
+        embed.weight.copy_(
+            torch.arange(1, 8 * hidden_size + 1, dtype=torch.float32).reshape(
+                8, hidden_size
+            )
+        )
+
+    def tracked_embed(input_ids: torch.Tensor, *, query_shard=None) -> torch.Tensor:
+        del query_shard
+        calls["embed_tokens"] += 1
+        return embed(input_ids)
+
+    def tracked_enorm(x: torch.Tensor) -> torch.Tensor:
+        calls["enorm"] += 1
+        return x * 2.0
+
+    def tracked_hnorm(x: torch.Tensor) -> torch.Tensor:
+        calls["hnorm"] += 1
+        return x * 3.0
+
+    eh_proj = nn.Linear(2 * hidden_size, hidden_size, bias=False)
+    with torch.no_grad():
+        # Output equals first half (enorm) minus second half (hnorm) so any
+        # zeroing of embed_tokens at pos == 0 is immediately visible.
+        eh_proj.weight.zero_()
+        eh_proj.weight[:, :hidden_size].copy_(torch.eye(hidden_size))
+        eh_proj.weight[:, hidden_size:].copy_(-torch.eye(hidden_size))
+
+    orig_eh_forward = eh_proj.forward
+
+    def tracked_eh_proj(x: torch.Tensor) -> torch.Tensor:
+        calls["eh_proj_inputs"].append(x.clone())
+        return orig_eh_forward(x)
+
+    eh_proj.forward = tracked_eh_proj
+
+    class _FakeDecoder(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.comm_manager = SimpleNamespace(final_norm=self._final_norm)
+
+        def _final_norm(self, hidden_states, residual, ctx, norm):
+            del residual, ctx
+            calls["final_norm"] += 1
+            return norm(hidden_states), None
+
+        def forward(self, positions, hidden_states, ctx, residual):
+            calls["decoder_inputs"].append(
+                (positions.clone(), hidden_states.clone(), ctx.forward_mode, residual)
+            )
+            return hidden_states + 1.0, hidden_states
+
+    model.embed_tokens = tracked_embed
+    model.enorm = tracked_enorm
+    model.hnorm = tracked_hnorm
+    model.eh_proj = eh_proj
+    model.decoder = _FakeDecoder()
+    model.shared_head = nn.Module()
+    model.shared_head.norm = lambda x: x * 5.0
+    return model, calls
+
+
+def test_nextn_model_inherits_deepseek_forward_and_preserves_pos0_embedding() -> None:
+    """GlmMoeDsaModelNextN forwards query_shard while matching DeepseekModelNextN (no pos==0 zeroing)."""
+    assert issubclass(GlmMoeDsaModelNextN, DeepseekModelNextN)
+
+    model, calls = _make_nextn_model(hidden_size=4)
+    input_ids = torch.tensor([0, 3, 5], dtype=torch.long)
+    positions = torch.tensor([0, 1, 0], dtype=torch.long)
+    captured = torch.tensor(
+        [
+            [0.5, 1.0, 1.5, 2.0],
+            [2.5, 3.0, 3.5, 4.0],
+            [4.5, 5.0, 5.5, 6.0],
+        ],
+        dtype=torch.float32,
+    )
+    ctx = SimpleNamespace(forward_mode=ForwardMode.EXTEND, query_shard=None)
+
+    output, extra = model(input_ids, positions, ctx, captured_hidden_states=captured)
+
+    assert extra is None
+    assert calls["embed_tokens"] == 1
+    assert calls["enorm"] == 1
+    assert calls["hnorm"] == 1
+    assert calls["final_norm"] == 1
+
+    expected_embed = torch.arange(1, 33, dtype=torch.float32).reshape(8, 4)[input_ids]
+    expected_fused = torch.cat((expected_embed * 2.0, captured * 3.0), dim=-1)
+    torch.testing.assert_close(calls["eh_proj_inputs"][0], expected_fused)
+    # Explicitly confirm pos==0 rows (0 and 2) carried non-zero embeddings.
+    assert torch.all(calls["eh_proj_inputs"][0][0, :4] > 0)
+    assert torch.all(calls["eh_proj_inputs"][0][2, :4] > 0)
+
+    expected_decoder_in = expected_embed * 2.0 - captured * 3.0
+    torch.testing.assert_close(calls["decoder_inputs"][0][1], expected_decoder_in)
+    torch.testing.assert_close(output, (expected_decoder_in + 1.0) * 5.0)
+
+
+def test_nextn_model_idle_forward_feeds_empty_rows_and_skips_embed_and_final_norm() -> (
+    None
+):
+    """DP-idle forwards feed an empty (0, 2*H) tensor to eh_proj and still enter decoder."""
+    model, calls = _make_nextn_model(hidden_size=4)
+    ctx = SimpleNamespace(forward_mode=ForwardMode.IDLE, query_shard=None)
+    empty = torch.empty(0, dtype=torch.long)
+
+    output, extra = model(empty, empty, ctx, captured_hidden_states=None)
+
+    assert extra is None
+    assert calls["embed_tokens"] == 0
+    assert calls["enorm"] == 0
+    assert calls["hnorm"] == 0
+    assert calls["final_norm"] == 0
+    assert len(calls["eh_proj_inputs"]) == 1
+    assert calls["eh_proj_inputs"][0].shape == (0, 8)
+    assert calls["eh_proj_inputs"][0].dtype == model.eh_proj.weight.dtype
+    assert len(calls["decoder_inputs"]) == 1
+    assert calls["decoder_inputs"][0][1].shape == (0, 4)
+    assert output.shape == (0, 4)
+
+
+def test_nextn_model_non_idle_requires_captured_hidden_states() -> None:
+    model, _ = _make_nextn_model(hidden_size=4)
+    ctx = SimpleNamespace(forward_mode=ForwardMode.DECODE, query_shard=None)
+    with pytest.raises(ValueError, match="captured_hidden_states"):
+        model(
+            torch.tensor([1], dtype=torch.long),
+            torch.tensor([1], dtype=torch.long),
+            ctx,
+            captured_hidden_states=None,
+        )
+
+
+@pytest.mark.parametrize("rms_norm_eps", [1e-5, 1e-6])
+def test_glm_moe_dsa_attention_propagates_config_rms_norm_eps(
+    rms_norm_eps: float,
+) -> None:
+    """q_a_layernorm, kv_a_layernorm, and fused_qk_layernorm inherit config.rms_norm_eps."""
+    attn = _make_attention(rms_norm_eps=rms_norm_eps)
+
+    assert attn.q_a_layernorm.variance_epsilon == rms_norm_eps
+    assert attn.kv_a_layernorm.variance_epsilon == rms_norm_eps
+    assert attn.fused_qk_layernorm.q_a_norm is attn.q_a_layernorm
+    assert attn.fused_qk_layernorm.kv_a_norm is attn.kv_a_layernorm
+    # Indexer LayerNorm keeps its architectural eps=1e-6 regardless of rms_norm_eps.
+    assert attn.indexer.k_norm.variance_epsilon == 1e-6
+
+
+def test_glm_moe_dsa_attention_requires_q_lora_rank() -> None:
+    with pytest.raises(ValueError, match="GLM DSA requires q_lora_rank"):
+        _make_attention(q_lora_rank=None)
+
+
 # ---------------------------------------------------------------------------
 # DSA runtime performance hooks & structural invariants
 # ---------------------------------------------------------------------------

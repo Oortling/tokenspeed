@@ -83,7 +83,7 @@ from tokenspeed.runtime.layers.attention.dcp.placement import (
 from tokenspeed.runtime.layers.attention.page_table import (
     build_prefill_kv_workspace_slots,
 )
-from tokenspeed.runtime.layers.layernorm import FusedRMSNorm, LayerNorm, RMSNorm
+from tokenspeed.runtime.layers.layernorm import LayerNorm, RMSNorm
 from tokenspeed.runtime.layers.linear import (
     MergedColumnParallelLinear,
     ReplicatedLinear,
@@ -2462,6 +2462,8 @@ class GlmMoeDsaAttention(GlmDsaSparseAttentionMixin, DeepseekV3AttentionMLA):
         skip_rope: bool = False,
         is_nextn: bool = False,
     ) -> None:
+        if q_lora_rank is None:
+            raise ValueError("GLM DSA requires q_lora_rank.")
         rope_scaling = _glm_dsa_rope_scaling(rope_scaling)
         super().__init__(
             config=config,
@@ -2482,15 +2484,6 @@ class GlmMoeDsaAttention(GlmDsaSparseAttentionMixin, DeepseekV3AttentionMLA):
             reduce_attn_results=reduce_attn_results,
             alt_stream=alt_stream,
             skip_rope=skip_rope,
-        )
-        if q_lora_rank is None:
-            raise ValueError("GLM DSA requires q_lora_rank.")
-        # process_weights picks DeepGEMM only after converting FP8 block scales for it.
-        self.q_a_layernorm = RMSNorm(q_lora_rank, eps=1e-6)
-        self.kv_a_layernorm = RMSNorm(kv_lora_rank, eps=1e-6)
-        self.fused_qk_layernorm = FusedRMSNorm(
-            self.q_a_layernorm,
-            self.kv_a_layernorm,
         )
         self.index_topk = config.index_topk
         self.indexer_logits_dtype = {

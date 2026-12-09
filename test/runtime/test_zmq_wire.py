@@ -290,11 +290,15 @@ def _ready_max_num_seqs(server_args, *, dp_size: int) -> int:
         # Decode with explicit extra slots: advertise (B + E) * dp_size so SMG's
         # per-rank window (wire // dp_size) matches max_resident_requests = B + E.
         ("decode", 8, 40, 2, 56),
+        ("decode", 8, 40, 5, 80),
         ("decode", 1, 40, 2, 42),
+        ("decode", 1, 40, 40, 80),
         ("decode", 2, 9, 4, 16),
-        # Decode with omitted extra slots defaults to E = B (C = 2B).
-        ("decode", 8, 40, None, 80),
-        ("decode", 1, 40, None, 80),
+        # Decode with omitted extra slots still defaults E = B internally, but
+        # keeps advertising server_args.max_num_seqs so legacy clusters do not
+        # silently double frontend concurrency.
+        ("decode", 8, 40, None, 40),
+        ("decode", 1, 40, None, 40),
         # Decode with explicit E = 0 retains server_args.max_num_seqs unchanged.
         ("decode", 8, 40, 0, 40),
         ("decode", 1, 40, 0, 40),
@@ -329,46 +333,59 @@ def test_engine_ready_response_max_num_seqs_includes_decode_extra_slots(
     # Internal execution-batch bound stays untouched on server_args.
     assert server_args.max_num_seqs == max_num_seqs
     if mode == "decode":
-        expected_per_rank = (
-            max_num_seqs // dp_size + server_args.disaggregation_decode_extra_slots
+        assert server_args._disaggregation_decode_extra_slots_explicit is (
+            extra_slots is not None
         )
-        assert reported // dp_size == expected_per_rank
+        if extra_slots is None:
+            # Internal E = B residency default (PR #3362) stays intact.
+            assert (
+                server_args.disaggregation_decode_extra_slots == max_num_seqs // dp_size
+            )
+            assert reported == max_num_seqs
+        else:
+            expected_per_rank = (
+                max_num_seqs // dp_size + server_args.disaggregation_decode_extra_slots
+            )
+            assert reported // dp_size == expected_per_rank
 
 
-def test_engine_ready_response_max_num_seqs_defensive_stubs():
-    from types import SimpleNamespace
+def test_engine_ready_response_max_num_seqs_edge_cases():
+    from tokenspeed.runtime.utils.server_args import ServerArgs
 
-    # Ungated (max_num_seqs=0) must remain 0 even if extra_slots > 0.
-    ungated = SimpleNamespace(
-        max_num_seqs=0,
-        chunked_prefill_size=0,
-        kv_parallel_size=1,
-        served_model_name="m",
+    # Ungated (max_num_seqs=0) must remain 0 even when decode extra slots are explicit.
+    ungated = ServerArgs(
         model="m",
+        device="cpu",
+        world_size=8,
+        attn_tp_size=1,
         disaggregation_mode="decode",
+        max_num_seqs=8,
         disaggregation_decode_extra_slots=2,
     )
+    ungated.max_num_seqs = 0
     assert _ready_max_num_seqs(ungated, dp_size=8) == 0
 
-    # Stub omitting disaggregation_decode_extra_slots falls back cleanly.
-    minimal = SimpleNamespace(
-        max_num_seqs=32,
-        chunked_prefill_size=0,
-        kv_parallel_size=1,
-        served_model_name="m",
+    # Explicit extra slots on a non-decode role are ignored.
+    non_decode = ServerArgs(
         model="m",
-        disaggregation_mode="decode",
-    )
-    assert _ready_max_num_seqs(minimal, dp_size=4) == 32
-
-    # Stray extra_slots on a non-decode role is ignored.
-    non_decode = SimpleNamespace(
-        max_num_seqs=64,
-        chunked_prefill_size=0,
-        kv_parallel_size=1,
-        served_model_name="m",
-        model="m",
+        device="cpu",
+        world_size=1,
+        attn_tp_size=1,
         disaggregation_mode="prefill",
+        max_num_seqs=64,
+        disaggregation_decode_extra_slots=0,
+    )
+    non_decode.disaggregation_decode_extra_slots = 4
+    assert _ready_max_num_seqs(non_decode, dp_size=1) == 64
+
+    # dp_size=0 clamps to effective_dp=1 cleanly without dividing by zero.
+    single = ServerArgs(
+        model="m",
+        device="cpu",
+        world_size=1,
+        attn_tp_size=1,
+        disaggregation_mode="decode",
+        max_num_seqs=16,
         disaggregation_decode_extra_slots=4,
     )
-    assert _ready_max_num_seqs(non_decode, dp_size=1) == 64
+    assert _ready_max_num_seqs(single, dp_size=0) == 20

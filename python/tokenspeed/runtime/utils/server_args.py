@@ -1087,6 +1087,9 @@ class ServerArgs:
     _speculative_widths_explicit: bool = dataclasses.field(
         default=False, init=False, repr=False
     )
+    _disaggregation_decode_extra_slots_explicit: bool = dataclasses.field(
+        default=False, init=False, repr=False
+    )
 
     @property
     def spec_context_pad(self) -> int:
@@ -1630,6 +1633,9 @@ class ServerArgs:
             else:
                 self.max_num_seqs = 160
 
+        self._disaggregation_decode_extra_slots_explicit = (
+            self.disaggregation_decode_extra_slots is not None
+        )
         if self.disaggregation_decode_extra_slots is None:
             self.disaggregation_decode_extra_slots = (
                 self.max_num_seqs // self.mapping.attn.dp_size

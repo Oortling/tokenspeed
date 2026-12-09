@@ -1279,6 +1279,17 @@ grows to C; an explicit positive limit is preserved. See
 [Retraction snapshot pool](#retraction-snapshot-pool) for its Host-memory
 cost and independent image-storage limits.
 
+When `--disaggregation-decode-extra-slots` is **explicitly set** to a positive
+integer `E`, the ZMQ ready handshake (`EngineCoreReadyResponse.max_num_seqs`)
+advertises `(B + E) * attention DP size` (logged at startup) so frontends such
+as SMG open their per-rank PD admission window to `C = B + E` while active
+decode execution batches stay bounded by `B`. When the flag is omitted
+(defaulting `E = B` internally), ZMQ ready `max_num_seqs` continues to advertise
+`--max-num-seqs` (`B * attention DP size`) so existing deployments do not
+silently double frontend admission concurrency on upgrade. Pass an explicit
+`--disaggregation-decode-extra-slots E` (or `0` to disable extra slots
+altogether) to control frontend admission explicitly.
+
 This change requires matching TokenSpeed runtime and native components, even
 when E=0. Do not mix runtime or scheduler builds from before this API change
 with builds that include it. For source deployments, rebuild and install

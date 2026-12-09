@@ -342,16 +342,21 @@ def _model_facts(hf_config) -> dict:
 def _reported_max_num_seqs(server_args, dp_size: int) -> int:
     """Engine-wide sequence admission window advertised to the frontend.
 
-    On a disaggregated decode engine with ``disaggregation_decode_extra_slots > 0``,
-    each attention-DP rank holds ``max_batch_size + extra_slots`` resident slots
-    (while active decode batches remain bounded by ``max_batch_size``). Because
-    the frontend splits ``max_num_seqs`` across ``dp_size`` ranks to compute
-    each rank's PD admission window, include those extra resident slots so
-    requests can pipeline into them while decode execution stays bounded.
+    On a disaggregated decode engine where ``--disaggregation-decode-extra-slots``
+    was explicitly configured to a positive value, each attention-DP rank holds
+    ``max_batch_size + extra_slots`` resident slots (while active decode batches
+    remain bounded by ``max_batch_size``). Because the frontend splits
+    ``max_num_seqs`` across ``dp_size`` ranks to compute each rank's PD admission
+    window, include those explicitly configured extra resident slots so requests
+    can pipeline into them while decode execution stays bounded. When the flag
+    is omitted on ``ServerArgs`` (which defaults ``extra_slots`` to ``B``
+    internally), keep advertising ``server_args.max_num_seqs`` so existing
+    deployments do not silently double frontend admission concurrency.
     """
     extra_slots = (
-        getattr(server_args, "disaggregation_decode_extra_slots", None) or 0
-        if getattr(server_args, "disaggregation_mode", None) == "decode"
+        server_args.disaggregation_decode_extra_slots or 0
+        if server_args.disaggregation_mode == "decode"
+        and server_args._disaggregation_decode_extra_slots_explicit
         else 0
     )
     if extra_slots > 0 and server_args.max_num_seqs > 0:

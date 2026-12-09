@@ -1733,6 +1733,15 @@ class HostBootstrap:
                     else None
                 ),
             )
+            if ready_response.max_num_seqs != server_args.max_num_seqs:
+                logger.info(
+                    f"Advertising ZMQ ready max_num_seqs={ready_response.max_num_seqs} "
+                    f"(exec_batch={server_args.max_num_seqs}, "
+                    f"decode_extra_slots={server_args.disaggregation_decode_extra_slots}/rank, "
+                    f"dp_size={mapping.attn.dp_size}); pass "
+                    "--disaggregation-decode-extra-slots 0 to cap frontend admission "
+                    "at exec_batch."
+                )
             if (specs.expert_rebalance is None) == server_args.enable_eplb:
                 raise RuntimeError(
                     "--enable-eplb and the device side's expert placement updater "

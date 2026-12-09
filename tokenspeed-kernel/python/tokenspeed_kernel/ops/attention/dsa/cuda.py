@@ -135,8 +135,10 @@ def _pad_decode_query(q: torch.Tensor, q_len_per_req: int) -> tuple[torch.Tensor
 
 def _flatten_regular_kv_cache(kv_cache: torch.Tensor, page_size: int) -> torch.Tensor:
     if kv_cache.dim() == 2:
-        return kv_cache.view(-1, 1, kv_cache.shape[-1])
+        return kv_cache.unsqueeze(1)
     if kv_cache.dim() == 3:
+        if kv_cache.shape[1] == 1:
+            return kv_cache
         return kv_cache.reshape(-1, kv_cache.shape[-2], kv_cache.shape[-1])
     if kv_cache.dim() == 4:
         if kv_cache.shape[1] != int(page_size):
@@ -146,6 +148,45 @@ def _flatten_regular_kv_cache(kv_cache: torch.Tensor, page_size: int) -> torch.T
             )
         return kv_cache.reshape(-1, kv_cache.shape[-2], kv_cache.shape[-1])
     raise ValueError(f"unsupported kv_cache shape {tuple(kv_cache.shape)}")
+
+
+def _can_use_flashmla_bf16_decode(
+    q: torch.Tensor, kv_cache: torch.Tensor, page_size: int
+) -> bool:
+    """O(1) zero-copy layout, alignment, and head-count guard for SM90
+    ``flash_mla_sparse_fwd`` BF16 decode.
+
+    Layouts not accepted zero-copy by SM90 FlashMLA (non-BF16 KV, strided 4D
+    paged KV from padded arenas, ``[pages, 1, page_size, d]``, 3D
+    ``[pages, page_size, d]``, non-unit channel stride, <16B alignment, or
+    ``heads == 0`` / ``heads > 128``) fall back to ``triton_dsa_decode``
+    without allocating a full-pool copy.
+    """
+    if kv_cache.dtype != torch.bfloat16:
+        return False
+    actual_heads = q.shape[-2]
+    if actual_heads <= 0 or actual_heads > 128:
+        return False
+    if kv_cache.ndim not in (2, 3, 4):
+        return False
+    if kv_cache.stride(-1) != 1 or (kv_cache.data_ptr() % 16) != 0:
+        return False
+    d_qk = kv_cache.shape[-1]
+    if kv_cache.ndim == 2:
+        return kv_cache.shape[0] <= 1 or (kv_cache.stride(0) % 8 == 0)
+    if kv_cache.ndim == 3:
+        return kv_cache.shape[1] == 1 and (
+            kv_cache.shape[0] <= 1 or kv_cache.stride(0) % 8 == 0
+        )
+    # 4D paged layout must flatten to [pages * page_size, 1, d_qk] zero-copy.
+    ps = int(page_size)
+    return (
+        kv_cache.shape[1] == ps
+        and kv_cache.shape[2] == 1
+        and kv_cache.stride(1) == d_qk
+        and (d_qk % 8 == 0)
+        and (kv_cache.shape[0] <= 1 or kv_cache.stride(0) == ps * kv_cache.stride(1))
+    )
 
 
 def _paged_sparse_kv_cache(
@@ -1041,7 +1082,9 @@ if _HAS_FLASH_MLA:
         enable_pdl: bool,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         del sparse_kv_cache
-        if kv_cache is not None and kv_cache.dtype != torch.bfloat16:
+        if kv_cache is not None and not _can_use_flashmla_bf16_decode(
+            q, kv_cache, page_size
+        ):
             from tokenspeed_kernel.ops.attention.dsa.triton import triton_dsa_decode
 
             return triton_dsa_decode(

@@ -414,7 +414,8 @@ def test_sm90_registry_selection_and_isolation() -> None:
                 ignore_layout=False,
             )
 
-        # Non-BF16 kv_cache falls back cleanly to triton_dsa_decode.
+        # Non-BF16 kv_cache and layouts/heads unsupported zero-copy by SM90
+        # FlashMLA must fall back cleanly to triton_dsa_decode without copying.
         from tokenspeed_kernel.ops.attention.dsa import triton as dsa_triton
 
         fallback_calls: list[dict] = []
@@ -427,28 +428,94 @@ def test_sm90_registry_selection_and_isolation() -> None:
 
         dsa_triton.triton_dsa_decode = _fake_triton_decode
         try:
-            res = dsa_cuda.flashmla_dsa_decode_bf16(
-                q=torch.zeros((2, 8, 576), dtype=torch.bfloat16),
-                kv_cache=torch.zeros((64, 576), dtype=torch.float8_e4m3fn),
-                sparse_kv_cache=None,
-                topk_slots=torch.full((2, 512), -1, dtype=torch.int32),
-                topk_lens=torch.zeros((2,), dtype=torch.int32),
-                max_seqlen_k=64,
-                qk_nope_head_dim=128,
-                kv_lora_rank=512,
-                qk_rope_head_dim=64,
-                softmax_scale=1.0,
-                page_size=64,
-                q_len_per_req=1,
-                kv_seq_lens=None,
-                logit_cap=0.0,
-                k_scale=1.0,
-                return_lse=False,
-                out=None,
-                enable_pdl=False,
-            )
-            assert res is sentinel
-            assert len(fallback_calls) == 1
+            strided_4d_kv = torch.zeros((4, 71, 1, 576), dtype=torch.bfloat16)[
+                :, :64, :, :
+            ]
+            pages_1_ps_kv = torch.zeros((4, 1, 64, 576), dtype=torch.bfloat16)
+            pages_3d_kv = torch.zeros((4, 64, 576), dtype=torch.bfloat16)
+            non_unit_last_kv = torch.zeros((64, 576 * 2), dtype=torch.bfloat16)[:, ::2]
+            unaligned_ptr_kv = torch.zeros((64 * 576 + 1,), dtype=torch.bfloat16)[
+                1:
+            ].view(64, 576)
+            unaligned_stride_2d = torch.zeros((8, 578), dtype=torch.bfloat16)[:, :576]
+
+            rejected_cases = [
+                (
+                    torch.zeros((2, 8, 576), dtype=torch.bfloat16),
+                    torch.zeros((64, 576), dtype=torch.float8_e4m3fn),
+                ),
+                (
+                    torch.zeros((2, 64, 576), dtype=torch.bfloat16),
+                    strided_4d_kv,
+                ),
+                (
+                    torch.zeros((2, 64, 576), dtype=torch.bfloat16),
+                    pages_1_ps_kv,
+                ),
+                (
+                    torch.zeros((2, 64, 576), dtype=torch.bfloat16),
+                    pages_3d_kv,
+                ),
+                (
+                    torch.zeros((2, 64, 576), dtype=torch.bfloat16),
+                    non_unit_last_kv,
+                ),
+                (
+                    torch.zeros((2, 64, 576), dtype=torch.bfloat16),
+                    unaligned_ptr_kv,
+                ),
+                (
+                    torch.zeros((2, 64, 576), dtype=torch.bfloat16),
+                    unaligned_stride_2d,
+                ),
+                (
+                    torch.zeros((2, 192, 576), dtype=torch.bfloat16),
+                    torch.zeros((64, 576), dtype=torch.bfloat16),
+                ),
+                (
+                    torch.zeros((2, 0, 576), dtype=torch.bfloat16),
+                    torch.zeros((64, 576), dtype=torch.bfloat16),
+                ),
+            ]
+            for q_case, kv_case in rejected_cases:
+                fallback_calls.clear()
+                assert not dsa_cuda._can_use_flashmla_bf16_decode(q_case, kv_case, 64)
+                res = dsa_cuda.flashmla_dsa_decode_bf16(
+                    q=q_case,
+                    kv_cache=kv_case,
+                    sparse_kv_cache=None,
+                    topk_slots=torch.full((2, 512), -1, dtype=torch.int32),
+                    topk_lens=torch.zeros((2,), dtype=torch.int32),
+                    max_seqlen_k=64,
+                    qk_nope_head_dim=128,
+                    kv_lora_rank=512,
+                    qk_rope_head_dim=64,
+                    softmax_scale=1.0,
+                    page_size=64,
+                    q_len_per_req=1,
+                    kv_seq_lens=None,
+                    logit_cap=0.0,
+                    k_scale=1.0,
+                    return_lse=False,
+                    out=None,
+                    enable_pdl=False,
+                )
+                assert res is sentinel
+                assert len(fallback_calls) == 1
+                assert fallback_calls[0]["kv_cache"].data_ptr() == kv_case.data_ptr()
+
+            # Valid zero-copy layouts are accepted and flatten without copying.
+            valid_q = torch.zeros((2, 64, 576), dtype=torch.bfloat16)
+            for valid_kv in (
+                torch.zeros((128, 576), dtype=torch.bfloat16),
+                torch.zeros((128, 1, 576), dtype=torch.bfloat16),
+                torch.zeros((2, 64, 1, 576), dtype=torch.bfloat16),
+                torch.zeros((128, 584), dtype=torch.bfloat16)[:, :576],
+            ):
+                assert dsa_cuda._can_use_flashmla_bf16_decode(valid_q, valid_kv, 64)
+                flat = dsa_cuda._flatten_regular_kv_cache(valid_kv, 64)
+                assert flat.data_ptr() == valid_kv.data_ptr()
+                assert flat.shape == (128, 1, 576)
         finally:
             dsa_triton.triton_dsa_decode = prev_triton_decode
 

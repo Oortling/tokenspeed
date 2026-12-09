@@ -1237,7 +1237,9 @@ class GlmDsaSparseAttentionMixin:
                 group_ends,
                 topk=topk,
                 softmax_scale=self.indexer.weights_softmax_scale,
-                batch_invariant=False,
+                batch_invariant=(
+                    global_server_args_dict["numerics"] in BITWISE_ENVELOPES
+                ),
                 page_size=pool.index_k_page_size,
                 q_scales=q_scales,
                 max_logits_bytes=max_logits_bytes,
@@ -2553,7 +2555,13 @@ class GlmMoeDsaAttention(GlmDsaSparseAttentionMixin, DeepseekV3AttentionMLA):
             return hidden_states
         _qkv_width = self.q_lora_rank + self.kv_lora_rank + self.qk_rope_head_dim
         if hidden_states.shape[0] == 0:
-            qkv = hidden_states.new_empty(0, _qkv_width, dtype=torch.bfloat16)
+            qkv_dtype = (
+                hidden_states.dtype
+                if hidden_states.dtype.is_floating_point
+                and hidden_states.dtype.itemsize >= 2
+                else torch.bfloat16
+            )
+            qkv = hidden_states.new_empty(0, _qkv_width, dtype=qkv_dtype)
         else:
             qkv = self.fused_qkv_a_proj_with_mqa(
                 hidden_states,
@@ -2574,8 +2582,9 @@ class GlmMoeDsaAttention(GlmDsaSparseAttentionMixin, DeepseekV3AttentionMLA):
         if q_a.size(0) > 0:
             self.fused_qk_layernorm(input_q_a=q_a, input_kv_a=kv_a, output_q_a=q_norm)
 
-        # Keep decode top-k synchronous under head-TP exchanges so KVP top-k
-        # collectives never overlap head-TP collectives on a second stream.
+        # Keep decode top-k synchronous under head-TP exchanges or when KVP
+        # top-k runs an unowned NCCL all_gather (SM90 KVP>1), so collectives
+        # never contend across streams.
         fork_decode_topk = (
             not self.head_tp_exchanges(ctx)
             and ctx.num_extends == 0
@@ -2583,6 +2592,13 @@ class GlmMoeDsaAttention(GlmDsaSparseAttentionMixin, DeepseekV3AttentionMLA):
             and (
                 not self.skip_indexer_topk
                 or (self.is_nextn and ctx.attn_backend.sparse_topk.decode is None)
+            )
+            and (
+                ctx.attn_backend.cache_placement(self.attn_mqa) is None
+                or (
+                    self.owned_decode_topk
+                    and ctx.attn_backend.takes_owned_decode_topk(self.attn_mqa)
+                )
             )
         )
         with self.decode_topk_fork.scope(enable=fork_decode_topk):
@@ -2884,10 +2900,6 @@ class GlmMoeDsaDecoderLayer(DeepseekV3DecoderLayer):
     @property
     def attention_cls(self) -> type[nn.Module]:
         return GlmMoeDsaAttention
-
-    @property
-    def dense_batch_invariant(self) -> bool:
-        return False
 
     def attention_kwargs(self, prefix: str) -> dict:
         return {**super().attention_kwargs(prefix), "is_nextn": self.is_nextn}

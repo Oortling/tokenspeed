@@ -1466,6 +1466,343 @@ def test_idle_dp_rank_joins_head_tp_decode_exchange_and_plain_idle_skips_attn() 
 
 
 # ---------------------------------------------------------------------------
+# QCP / Head-TP invariants & 4-rank gloo numerical parity
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("rank", [0, 3])
+def test_qcp_nextn_real_embed_after_set_embed_and_head_avoids_modulo_corruption(
+    monkeypatch: pytest.MonkeyPatch,
+    rank: int,
+) -> None:
+    """Real QCP NextN embed_tokens rebuilt by set_embed_and_head matches target with zero collectives."""
+    vocab_size, hidden_size, world = 154880, 8, 4
+    shard_rows = vocab_size // world  # 38720
+    mapping = _qcp_mapping(rank=rank, world_size=world, qcp=True, head_tp=False)
+
+    # Target GlmMoeDsaModel builds replicated (tp_size=1) embed_tokens.
+    target_embed = VocabParallelEmbedding(
+        vocab_size, hidden_size, params_dtype=torch.bfloat16
+    )
+    row_vals = torch.arange(vocab_size, dtype=torch.float32).unsqueeze(1)
+    col_vals = torch.arange(hidden_size, dtype=torch.float32).unsqueeze(0) * 0.01
+    with torch.no_grad():
+        target_embed.weight.copy_((row_vals + col_vals).to(torch.bfloat16))
+    target_head = nn.Parameter(
+        torch.ones((shard_rows, hidden_size), dtype=torch.bfloat16), requires_grad=False
+    )
+
+    # Draft GlmMoeDsaForCausalLMNextN initially holds attn-TP sharded embed_tokens.
+    draft = GlmMoeDsaForCausalLMNextN.__new__(GlmMoeDsaForCausalLMNextN)
+    nn.Module.__init__(draft)
+    draft.config = SimpleNamespace(vocab_size=vocab_size, hidden_size=hidden_size)
+    draft.mapping = mapping
+    model = GlmMoeDsaModelNextN.__new__(GlmMoeDsaModelNextN)
+    nn.Module.__init__(model)
+    model.mapping = mapping
+    model.embed_tokens = VocabParallelEmbedding(
+        vocab_size,
+        hidden_size,
+        params_dtype=torch.bfloat16,
+        tp_rank=mapping.attn.tp_rank,
+        tp_size=mapping.attn.tp_size,
+        tp_group=mapping.attn.tp_group,
+    )
+    seen_enorm_inputs: list[torch.Tensor] = []
+    model.enorm = lambda x: (seen_enorm_inputs.append(x.clone()), x)[1]
+    model.hnorm = lambda x: x
+    model.eh_proj = nn.Linear(
+        2 * hidden_size, hidden_size, bias=False, dtype=torch.bfloat16
+    )
+    with torch.no_grad():
+        model.eh_proj.weight.zero_()
+        model.eh_proj.weight[:, :hidden_size].copy_(
+            torch.eye(hidden_size, dtype=torch.bfloat16)
+        )
+
+    class _PassDecoder(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.comm_manager = SimpleNamespace(final_norm=lambda h, r, c, n: (h, None))
+
+        def forward(self, positions, hidden_states, ctx, residual):
+            return hidden_states, residual
+
+    model.decoder = _PassDecoder()
+    model.shared_head = nn.Module()
+    model.shared_head.norm = lambda x: x
+    draft.model = model
+    draft.lm_head = ParallelLMHead(
+        vocab_size,
+        hidden_size,
+        params_dtype=torch.bfloat16,
+        tp_rank=mapping.attn.tp_rank,
+        tp_size=mapping.attn.tp_size,
+        tp_group=mapping.attn.tp_group,
+    )
+
+    assert draft.model.embed_tokens.tp_size == world
+    draft.set_embed_and_head(target_embed.weight, target_head)
+    assert draft.model.embed_tokens.tp_size == 1
+    assert draft.model.embed_tokens.weight is target_embed.weight
+
+    # Must run purely locally under QCP without AG+RS or AR.
+    for op_name in ("all_reduce", "token_all_gather_rows", "token_reduce_scatter"):
+        monkeypatch.setattr(
+            vocab_parallel_embedding,
+            op_name,
+            lambda *_a, _op=op_name, **_kw: (_ for _ in ()).throw(
+                AssertionError(f"reconciled QCP NextN embed_tokens must not call {_op}")
+            ),
+        )
+
+    # Full prompt puts tokens >= shard_rows on every QCP rank plus position 0 on rank 0.
+    full_ids = torch.tensor(
+        [0, 42000, shard_rows - 1, shard_rows, 90000, 120000, 140000, vocab_size - 1],
+        dtype=torch.long,
+    )
+    full_pos = torch.arange(full_ids.numel(), dtype=torch.long)
+    plan = QueryShardPlan.from_forward(
+        total_tokens=full_ids.numel(),
+        input_lengths=[full_ids.numel()],
+        size=world,
+        rank=rank,
+        device="cpu",
+    )
+    local_ids = full_ids.index_select(0, plan.local_row_ids)
+    local_pos = full_pos.index_select(0, plan.local_row_ids)
+    captured = torch.zeros((plan.local_rows, hidden_size), dtype=torch.bfloat16)
+    ctx = SimpleNamespace(forward_mode=ForwardMode.EXTEND, query_shard=plan)
+
+    out, extra = draft.model(local_ids, local_pos, ctx, captured_hidden_states=captured)
+    assert extra is None
+    expected = target_embed.weight[local_ids]
+    torch.testing.assert_close(seen_enorm_inputs[0], expected)
+    torch.testing.assert_close(out, expected)
+    # Confirm tokens >= shard_rows are NOT corrupted to id % shard_rows.
+    high_mask = local_ids >= shard_rows
+    assert high_mask.any()
+    assert not torch.equal(
+        out[high_mask], target_embed.weight[local_ids[high_mask] % shard_rows]
+    )
+
+
+@pytest.mark.parametrize(
+    ("numerics", "expect_batch_invariant"), [("auto", False), ("rl-bitwise", True)]
+)
+def test_query_shard_prefill_topk_propagates_batch_invariant_envelope(
+    monkeypatch: pytest.MonkeyPatch,
+    numerics: str,
+    expect_batch_invariant: bool,
+) -> None:
+    """_compute_prefill_topk_indices_query_shard matches DSABackend.batch_invariant."""
+    mapping = _qcp_mapping(rank=0, world_size=4, qcp=True, head_tp=False)
+    attn = _make_attention(mapping=mapping, layer_id=0)
+    monkeypatch.setitem(global_server_args_dict, "numerics", numerics)
+    plan = QueryShardPlan.from_forward(
+        total_tokens=4, input_lengths=[4], size=4, rank=0, device="cpu"
+    )
+    group = QueryShardHistoryGroup(
+        requests=slice(0, 1),
+        row_base=0,
+        rows=10,
+        local_query=slice(0, plan.local_rows),
+        gather=SimpleNamespace(),
+    )
+    meta = DSAQueryShardMetadata(plan=plan, groups=(group,))
+    captured_flags: list[bool] = []
+
+    def fake_dsa_prefill_topk(
+        query,
+        weights,
+        kv_workspace_slots,
+        row_starts,
+        row_ends,
+        *,
+        topk: int,
+        batch_invariant: bool = False,
+        out=None,
+        lens_out=None,
+        **_kwargs,
+    ):
+        captured_flags.append(batch_invariant)
+        res = torch.zeros((query.shape[0], topk), dtype=torch.int32)
+        lens = torch.ones(query.shape[0], dtype=torch.int32)
+        if out is not None:
+            out.copy_(res)
+            lens_out.copy_(lens)
+            return out, lens_out
+        return res, lens
+
+    monkeypatch.setattr(glm5, "dsa_prefill_topk", fake_dsa_prefill_topk)
+
+    backend = SimpleNamespace(
+        require_query_shard_metadata=lambda: meta,
+        gather_history_index_k=lambda _lid, _pool, g: (
+            torch.zeros((g.rows, 16), dtype=torch.bfloat16),
+            None,
+        ),
+        identity_workspace_slots=lambda rows, device: torch.arange(
+            rows, device=device, dtype=torch.int64
+        ),
+    )
+    pool = SimpleNamespace(index_k_page_size=64, index_k_format="bf16")
+    ctx = SimpleNamespace(attn_backend=backend, token_to_kv_pool=pool, query_shard=plan)
+    indexer_out = GlmDsaIndexerOutput(
+        query=torch.zeros((plan.local_rows, 2, 16), dtype=torch.bfloat16),
+        key=torch.zeros((plan.local_rows, 16), dtype=torch.bfloat16),
+        weights=torch.ones((plan.local_rows, 2), dtype=torch.float32),
+    )
+    attn._compute_prefill_topk_indices_query_shard(
+        indexer_output=indexer_out,
+        ctx=ctx,
+        seq_lens=torch.tensor([10], dtype=torch.int32),
+        row_starts=torch.zeros(plan.local_rows, dtype=torch.int32),
+        row_ends=torch.full((plan.local_rows,), 10, dtype=torch.int32),
+        candidate_lens_cpu=torch.full((plan.local_rows,), 10, dtype=torch.int64),
+        kv_seq_lens=torch.tensor([10], dtype=torch.int32),
+        max_seq_len=10,
+        num_prefill_tokens=plan.local_rows,
+        topk=4,
+        row_requests=torch.zeros(plan.local_rows, dtype=torch.int32),
+    )
+    assert captured_flags == [expect_batch_invariant]
+
+
+def test_nextn_forward_scopes_report_collective_sizing_to_draft_narrowing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On QCP, NextN reports narrowed collective sizing iff ctx.draft_narrowing is set."""
+    extend_lens = [3, 4]
+    plan = QueryShardPlan.from_forward(
+        total_tokens=sum(extend_lens),
+        input_lengths=extend_lens,
+        size=4,
+        rank=0,
+        device="cpu",
+    )
+    mapping = _qcp_mapping(rank=0, world_size=4, qcp=True, head_tp=False)
+    comm = CommManager(
+        mapping=mapping,
+        layer_id=0,
+        is_moe=True,
+        prev_is_moe=True,
+        dense_batch_invariant=False,
+        query_sharded=True,
+    )
+    monkeypatch.setattr(
+        glm_moe_dsa_nextn,
+        "token_all_gather_rows",
+        lambda tensor, group, counts: torch.zeros(
+            (sum(counts), tensor.shape[-1]), dtype=tensor.dtype
+        ),
+    )
+
+    for has_narrowing, expected_counts in [
+        (True, list(plan.sampled_rows_per_rank)),
+        (False, list(plan.row_counts)),
+    ]:
+        draft = GlmMoeDsaForCausalLMNextN.__new__(GlmMoeDsaForCausalLMNextN)
+        nn.Module.__init__(draft)
+        draft.mapping = mapping
+        draft.lm_head = object()
+        observed_counts: list[list[int]] = []
+        observed_collective_tokens: list[int | None] = []
+
+        def fake_model(ids, pos, ctx_, captured_hidden_states=None):
+            observed_collective_tokens.append(ctx_.collective_num_tokens)
+            observed_counts.append(comm.moe_tp_ep_group_scattered_num_tokens(ctx_))
+            rows = plan.local_sampled_rows if has_narrowing else plan.local_rows
+            return torch.zeros((rows, 8), dtype=torch.bfloat16), None
+
+        draft.model = fake_model
+        draft.logits_processor = lambda ids, h, lm, meta: "ok"
+        ctx = ForwardContext(
+            attn_backend=SimpleNamespace(),
+            token_to_kv_pool=SimpleNamespace(),
+            bs=2,
+            num_extends=2,
+            input_num_tokens=sum(extend_lens),
+            forward_mode=ForwardMode.EXTEND,
+            output_layout=None,
+            gather_ids=torch.tensor([2, 6], dtype=torch.long),
+            draft_narrowing=object() if has_narrowing else None,
+            query_shard=plan,
+            logits_rows_selected=False,
+        )
+        assert (
+            draft.forward(
+                ctx,
+                torch.zeros(plan.local_rows, dtype=torch.long),
+                torch.zeros(plan.local_rows, dtype=torch.long),
+            )
+            == "ok"
+        )
+        assert observed_counts == [expected_counts]
+        assert observed_collective_tokens == [2 if has_narrowing else None]
+
+
+@pytest.mark.parametrize(
+    ("tp_batch_invariant", "expect_dense_bi"),
+    [("attn+dense", True), ("attn", False), ("none", False)],
+)
+def test_decoder_layer_inherits_dense_batch_invariant_for_attn_plus_dense(
+    monkeypatch: pytest.MonkeyPatch,
+    tp_batch_invariant: str,
+    expect_dense_bi: bool,
+) -> None:
+    """GlmMoeDsaDecoderLayer honors --tp-batch-invariant attn+dense on dense layers only."""
+    monkeypatch.setitem(
+        global_server_args_dict, "tp_batch_invariant", tp_batch_invariant
+    )
+    mapping = Mapping(
+        rank=0,
+        world_size=4,
+        attn_tp_size=1,
+        attn_dp_size=4,
+        attn_head_tp_size=4,
+        dense_tp_size=4,
+        dense_dp_size=1,
+        moe_tp_size=1,
+        moe_ep_size=4,
+        nprocs_per_node=4,
+    )
+    cfg = _tiny_config(num_hidden_layers=4)
+    cfg.first_k_dense_replace = 3
+    cfg.moe_layer_freq = 1
+    cfg.n_routed_experts = 4
+    cfg.n_shared_experts = 1
+    cfg.num_experts_per_tok = 2
+    cfg.n_group = 1
+    cfg.topk_group = 1
+    cfg.routed_scaling_factor = 1.0
+    cfg.norm_topk_prob = True
+    cfg.topk_method = "greedy"
+    cfg.scoring_func = "softmax"
+    cfg.moe_intermediate_size = 32
+    cfg.intermediate_size = 32
+    cfg.hidden_act = "silu"
+
+    dense_layer = GlmMoeDsaDecoderLayer(
+        config=cfg, layer_id=0, mapping=mapping, prefix="model.layers.0"
+    )
+    moe_layer = GlmMoeDsaDecoderLayer(
+        config=cfg, layer_id=3, mapping=mapping, prefix="model.layers.3"
+    )
+
+    assert dense_layer.is_moe_layer is False
+    assert dense_layer.dense_batch_invariant is expect_dense_bi
+    assert dense_layer.comm_manager.dense_batch_invariant is expect_dense_bi
+    assert type(dense_layer.mlp.down_proj).__name__ == (
+        "ColumnParallelLinear" if expect_dense_bi else "RowParallelLinear"
+    )
+
+    assert moe_layer.is_moe_layer is True
+    assert moe_layer.dense_batch_invariant is False
+    assert moe_layer.comm_manager.dense_batch_invariant is False
+
+
+# ---------------------------------------------------------------------------
 # Real 4-rank CPU gloo numerical parity directly on GlmMoeDsaAttention
 # ---------------------------------------------------------------------------
 
@@ -1507,6 +1844,506 @@ def _gloo_init(rank: int, rendezvous: str, mapping: Mapping) -> None:
     global_server_args_dict["force_deterministic_rsag"] = True
     global_server_args_dict["logprob_order"] = "torch"
     global_server_args_dict["mapping"] = mapping
+
+
+def _gloo_rms_norm(
+    x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-5
+) -> torch.Tensor:
+    variance = x.pow(2).mean(dim=-1, keepdim=True)
+    return x * torch.rsqrt(variance + eps) * weight
+
+
+def _gloo_weights() -> dict[str, torch.Tensor]:
+    gen = torch.Generator().manual_seed(7)
+
+    def linear(out_f: int, in_f: int) -> torch.Tensor:
+        return torch.randn(out_f, in_f, generator=gen) / in_f**0.5
+
+    return {
+        "qkv_a": linear(_GLOO_Q_LORA + _GLOO_KV_LORA + _GLOO_QK_ROPE, _GLOO_HIDDEN),
+        "q_b": linear(_GLOO_NUM_HEADS * (_GLOO_QK_NOPE + _GLOO_QK_ROPE), _GLOO_Q_LORA),
+        "kv_b": linear(_GLOO_NUM_HEADS * (_GLOO_QK_NOPE + _GLOO_V_DIM), _GLOO_KV_LORA),
+        "o": linear(_GLOO_HIDDEN, _GLOO_NUM_HEADS * _GLOO_V_DIM),
+        "q_norm": torch.rand(_GLOO_Q_LORA, generator=gen) + 0.5,
+        "kv_norm": torch.rand(_GLOO_KV_LORA, generator=gen) + 0.5,
+    }
+
+
+class _GlooDsaStubCore:
+    """CPU stand-in for PagedAttention + DSABackend.forward_sparse_prefill."""
+
+    def __init__(
+        self,
+        layer_id: int,
+        *,
+        slice_heads: int,
+        every_heads: int,
+        group: tuple[int, ...],
+    ) -> None:
+        self.layer_id = layer_id
+        self.tp_q_head_num = every_heads
+        self.slice_heads = slice_heads
+        self.every_heads = every_heads
+        self.group = group
+        self.calls_by_heads: dict[int, int] = {slice_heads: 0, every_heads: 0}
+        self.gathers = 0
+        self.history_gathers = 0
+        self.latent: torch.Tensor | None = None
+
+    def latent_prologue(
+        self, query, q_pe, latent_cache, positions, ctx, *, slots, expanded, key_rows
+    ):
+        assert expanded is None
+        assert (
+            query.shape[0]
+            == q_pe.shape[0]
+            == latent_cache.shape[0]
+            == positions.shape[0]
+        )
+        assert query.shape[1] in (self.slice_heads, self.every_heads)
+        if key_rows is None:
+            assert slots.shape[0] == query.shape[0]
+            latent = latent_cache
+        else:
+            plan = key_rows.plan
+            assert latent_cache.shape[0] == plan.local_rows
+            assert slots.shape[0] == plan.total_rows
+            gathered = token_all_gather(
+                latent_cache.contiguous(), key_rows.group, list(plan.row_counts)
+            )
+            self.gathers += 1
+            latent = plan.to_span_order(gathered)[plan.local_row_ids]
+        rotated = query.clone()
+        rotated[..., _GLOO_KV_LORA:] = (
+            q_pe * (positions.to(query.dtype) + 1.0)[:, None, None]
+        )
+        self.latent = latent[:, :_GLOO_KV_LORA].clone()
+        return SimpleNamespace(query=rotated)
+
+    def _attend(self, Q: torch.Tensor) -> torch.Tensor:
+        heads = Q.shape[1]
+        assert heads in (self.slice_heads, self.every_heads)
+        self.calls_by_heads[heads] += 1
+        kv_gain = 1.0 + self.latent.sum(dim=-1)
+        out = Q[..., :_GLOO_KV_LORA] * kv_gain[:, None, None]
+        out = out + 0.01 * Q[..., _GLOO_KV_LORA:].sum(dim=-1, keepdim=True)
+        return out.reshape(Q.shape[0], heads * _GLOO_KV_LORA)
+
+    def __call__(self, Q, k=None, v=None, positions=None, ctx=None, **kwargs):
+        assert k is None and v is None
+        return self._attend(Q)
+
+    def sparse_prefill(self, plan: QueryShardPlan, *, q, layer, **kwargs):
+        assert layer is self
+        assert q.shape[0] == plan.local_rows
+        assert q.shape[1] == self.every_heads
+        token_all_gather(self.latent.contiguous(), self.group, list(plan.row_counts))
+        self.history_gathers += 1
+        return self._attend(q)
+
+
+def _gloo_build_glm_attn(
+    mapping: Mapping,
+    weights: dict[str, torch.Tensor],
+    *,
+    is_nextn: bool = False,
+) -> GlmMoeDsaAttention:
+    cfg = SimpleNamespace(
+        rms_norm_eps=1e-5,
+        index_topk=4,
+        index_n_heads=2,
+        index_head_dim=16,
+        indexer_rope_interleave=False,
+        indexer_types=["shared"],
+    )
+    attn = GlmMoeDsaAttention(
+        config=cfg,
+        mapping=mapping,
+        hidden_size=_GLOO_HIDDEN,
+        num_heads=_GLOO_NUM_HEADS,
+        qk_nope_head_dim=_GLOO_QK_NOPE,
+        qk_rope_head_dim=_GLOO_QK_ROPE,
+        v_head_dim=_GLOO_V_DIM,
+        q_lora_rank=_GLOO_Q_LORA,
+        kv_lora_rank=_GLOO_KV_LORA,
+        max_position_embeddings=128,
+        layer_id=0,
+        prefix="layers.0.self_attn",
+        reduce_attn_results=False,
+        is_nextn=is_nextn,
+    )
+    attn.fused_qkv_a_proj_with_mqa.weight.data.copy_(weights["qkv_a"])
+    attn.q_b_proj.weight_loader(attn.q_b_proj.weight, weights["q_b"])
+    attn.kv_b_proj.weight_loader(attn.kv_b_proj.weight, weights["kv_b"])
+    attn.o_proj.weight_loader(attn.o_proj.weight, weights["o"])
+    attn.q_a_layernorm.weight.data.copy_(weights["q_norm"])
+    attn.kv_a_layernorm.weight.data.copy_(weights["kv_norm"])
+    attn.w_kc, attn.w_vc = _prepare_mla_kv_b_proj_weights(attn.kv_b_proj.weight, attn)
+
+    def fused_norm(input_q_a, input_kv_a, output_q_a):
+        output_q_a.copy_(_gloo_rms_norm(input_q_a, weights["q_norm"]))
+        input_kv_a.copy_(_gloo_rms_norm(input_kv_a, weights["kv_norm"]))
+
+    del attn.fused_qk_layernorm
+    attn.fused_qk_layernorm = fused_norm
+    del attn.attn_mqa
+    attn.attn_mqa = _GlooDsaStubCore(
+        0,
+        slice_heads=attn.num_local_heads,
+        every_heads=attn.num_heads if attn.has_head_tp else attn.num_local_heads,
+        group=mapping.attn.qcp_group,
+    )
+    return attn
+
+
+def _gloo_qcp_worker(
+    rank: int, rendezvous: str, tp_batch_invariant: str, lengths: list[int]
+) -> None:
+    qcp_head_tp = _qcp_mapping(
+        rank=rank, world_size=_GLOO_WORLD, qcp=True, head_tp=True
+    )
+    qcp_replicated = _qcp_mapping(
+        rank=rank, world_size=_GLOO_WORLD, qcp=True, head_tp=False
+    )
+    _gloo_init(rank, rendezvous, qcp_head_tp)
+    try:
+        weights = _gloo_weights()
+        total = sum(lengths)
+        plan = QueryShardPlan.from_forward(
+            total_tokens=total,
+            input_lengths=lengths,
+            size=_GLOO_WORLD,
+            rank=rank,
+            device="cpu",
+        )
+        gen = torch.Generator().manual_seed(11)
+        hidden_full = torch.randn(total, _GLOO_HIDDEN, generator=gen)
+        positions_full = torch.arange(total, dtype=torch.int64) * 2
+        span_slots = torch.arange(total, dtype=torch.int64)
+        own = plan.local_row_ids
+        hidden = hidden_full[own].contiguous()
+        positions = positions_full[own].contiguous()
+
+        global_server_args_dict["tp_batch_invariant"] = "none"
+        ref = _gloo_build_glm_attn(qcp_replicated, weights)
+        global_server_args_dict["tp_batch_invariant"] = tp_batch_invariant
+        sharded = _gloo_build_glm_attn(qcp_head_tp, weights)
+        assert sharded.has_head_tp is True
+        assert sharded.num_local_heads == _GLOO_NUM_HEADS // _GLOO_WORLD
+
+        comm = CommManager(
+            qcp_head_tp,
+            layer_id=0,
+            is_moe=False,
+            prev_is_moe=False,
+            dense_batch_invariant=False,
+            query_sharded=True,
+        )
+
+        def make_extend_ctx(*, narrow: bool) -> ForwardContext:
+            dummy_prefill = GlmDsaPrefillTopK(
+                workspace_indices=torch.empty((plan.local_rows, 0), dtype=torch.int32),
+                topk_lens=torch.zeros(plan.local_rows, dtype=torch.int32),
+                page_table=torch.empty((0, 0), dtype=torch.int32),
+                seq_lens=torch.tensor(lengths, dtype=torch.int32),
+                kv_seq_lens=torch.tensor(lengths, dtype=torch.int32),
+                max_seq_len=max(lengths),
+                kv_workspace_slots=torch.empty(0, dtype=torch.int64),
+            )
+            backend = SimpleNamespace(
+                spec_num_tokens=1,
+                sparse_topk=SparseTopKShare(prefill=dummy_prefill),
+                forward_decode_metadata=None,
+                write_locations=lambda _layer, _mode: span_slots,
+                forward_sparse_prefill=lambda **kw: kw["layer"].sparse_prefill(
+                    plan, **kw
+                ),
+                cache_placement=lambda _layer: None,
+                takes_owned_decode_topk=lambda _layer: False,
+            )
+            return ForwardContext(
+                attn_backend=backend,
+                token_to_kv_pool=None,
+                bs=len(lengths),
+                num_extends=len(lengths),
+                input_num_tokens=total,
+                forward_mode=ForwardMode.EXTEND,
+                output_layout=None,
+                gather_ids=torch.tensor(lengths, dtype=torch.long).cumsum(0) - 1,
+                draft_narrowing=object() if narrow else None,
+                query_shard=plan,
+            )
+
+        # 1. QCP Target Extend (uneven / empty-shard) through real GlmMoeDsaAttention.forward.
+        ctx_ext = make_extend_ctx(narrow=False)
+        expected = ref(positions, hidden, ctx_ext, comm)
+        actual = sharded(positions, hidden, ctx_ext, comm)
+        assert tuple(actual.shape) == (plan.local_rows, _GLOO_HIDDEN)
+        torch.testing.assert_close(actual, expected, atol=1e-4, rtol=1e-4)
+        assert sharded.attn_mqa.gathers == 1 and sharded.attn_mqa.history_gathers == 1
+
+        # 2. QCP NextN Step-0 Narrowing (exercises local_rows > 0 & local_sampled_rows == 0).
+        ctx_narrow = make_extend_ctx(narrow=True)
+        with report_collective_sizing(ctx_narrow, ctx_narrow.bs, ctx_narrow.bs):
+            expected_n = ref(positions, hidden, ctx_narrow, comm)
+            actual_n = sharded(positions, hidden, ctx_narrow, comm)
+        assert tuple(actual_n.shape) == (plan.local_sampled_rows, _GLOO_HIDDEN)
+        torch.testing.assert_close(actual_n, expected_n, atol=1e-4, rtol=1e-4)
+
+        # 3. QCP NextN Replicated-Row Decode (query_shard=None, head_tp_exchanges=False).
+        bs = 2
+        gen_d = torch.Generator().manual_seed(13)
+        dec_rows = torch.randn(bs, _GLOO_HIDDEN, generator=gen_d)
+        dec_pos = torch.tensor([5, 9], dtype=torch.int64)
+        dummy_decode = GlmDsaDecodeTopK(
+            topk_indices=torch.zeros((bs, 4), dtype=torch.int32),
+            topk_lens=torch.ones(bs, dtype=torch.int32),
+            dcp_index=None,
+        )
+        dec_backend = SimpleNamespace(
+            spec_num_tokens=1,
+            sparse_topk=SparseTopKShare(decode=dummy_decode),
+            forward_decode_metadata=None,
+            write_locations=lambda _layer, _mode: torch.arange(bs, dtype=torch.int64),
+            cache_placement=lambda _layer: None,
+            takes_owned_decode_topk=lambda _layer: False,
+        )
+        dec_ctx = ForwardContext(
+            attn_backend=dec_backend,
+            token_to_kv_pool=None,
+            bs=bs,
+            num_extends=0,
+            input_num_tokens=bs,
+            forward_mode=ForwardMode.DECODE,
+            output_layout=None,
+            query_shard=None,
+        )
+        assert not sharded.head_tp_exchanges(dec_ctx)
+        expected_d = ref(dec_pos, dec_rows, dec_ctx, comm)
+        actual_d = sharded(dec_pos, dec_rows, dec_ctx, comm)
+        assert tuple(actual_d.shape) == (bs, _GLOO_HIDDEN)
+        torch.testing.assert_close(actual_d, expected_d, atol=1e-4, rtol=1e-4)
+        assert sharded.attn_mqa.calls_by_heads == {
+            _GLOO_NUM_HEADS // _GLOO_WORLD: 1,
+            _GLOO_NUM_HEADS: 2,
+        }
+        dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+def _gloo_dp_worker(rank: int, rendezvous: str, tp_batch_invariant: str) -> None:
+    dp_head_tp = Mapping(
+        rank=rank,
+        world_size=_GLOO_WORLD,
+        attn_tp_size=1,
+        attn_dp_size=_GLOO_WORLD,
+        attn_head_tp_size=_GLOO_WORLD,
+        lm_head_tp_size=_GLOO_WORLD,
+        dense_tp_size=_GLOO_WORLD,
+        dense_dp_size=1,
+        moe_tp_size=1,
+        moe_ep_size=_GLOO_WORLD,
+        nprocs_per_node=_GLOO_WORLD,
+    )
+    dp_replicated = Mapping(
+        rank=rank,
+        world_size=_GLOO_WORLD,
+        attn_tp_size=1,
+        attn_dp_size=_GLOO_WORLD,
+        dense_tp_size=1,
+        dense_dp_size=_GLOO_WORLD,
+        moe_tp_size=1,
+        moe_ep_size=_GLOO_WORLD,
+        nprocs_per_node=_GLOO_WORLD,
+    )
+    _gloo_init(rank, rendezvous, dp_head_tp)
+    try:
+        weights = _gloo_weights()
+        row_counts = [
+            2,
+            0,
+            4,
+            2,
+        ]  # rank 1 is idle; active ranks carry 2-token verify windows
+        own_rows = row_counts[rank]
+        gen = torch.Generator().manual_seed(19 + rank)
+        hidden = torch.randn(own_rows, _GLOO_HIDDEN, generator=gen)
+        positions = torch.arange(own_rows, dtype=torch.int64) + rank
+
+        global_server_args_dict["tp_batch_invariant"] = "none"
+        ref = _gloo_build_glm_attn(dp_replicated, weights)
+        global_server_args_dict["tp_batch_invariant"] = tp_batch_invariant
+        sharded = _gloo_build_glm_attn(dp_head_tp, weights)
+
+        comm = CommManager(
+            dp_head_tp,
+            layer_id=0,
+            is_moe=False,
+            prev_is_moe=False,
+            dense_batch_invariant=False,
+            query_sharded=False,
+        )
+        idle_layer = GlmMoeDsaDecoderLayer.__new__(GlmMoeDsaDecoderLayer)
+        nn.Module.__init__(idle_layer)
+        idle_layer.self_attn = sharded
+        idle_layer.comm_manager = comm
+
+        def make_dp_ctx(*, narrow: bool) -> ForwardContext:
+            # Under narrowing (spec_num_tokens=2), verify windows [2, 0, 4, 2] narrow to bs [1, 0, 2, 1].
+            narrow_counts = [1, 0, 2, 1]
+            gather_map = {
+                0: torch.tensor([1], dtype=torch.long),
+                1: None,
+                2: torch.tensor([1, 3], dtype=torch.long),
+                3: torch.tensor([0], dtype=torch.long),
+            }
+            dummy_decode = (
+                GlmDsaDecodeTopK(
+                    topk_indices=torch.zeros((own_rows, 4), dtype=torch.int32),
+                    topk_lens=torch.ones(own_rows, dtype=torch.int32),
+                    dcp_index=None,
+                )
+                if own_rows > 0
+                else None
+            )
+            backend = SimpleNamespace(
+                spec_num_tokens=2 if narrow else 1,
+                sparse_topk=SparseTopKShare(decode=dummy_decode),
+                forward_decode_metadata=None,
+                write_locations=lambda _layer, _mode: torch.arange(
+                    own_rows, dtype=torch.int64
+                ),
+                cache_placement=lambda _layer: None,
+                takes_owned_decode_topk=lambda _layer: False,
+            )
+            return ForwardContext(
+                attn_backend=backend,
+                token_to_kv_pool=None,
+                bs=narrow_counts[rank] if narrow else own_rows,
+                num_extends=0,
+                input_num_tokens=own_rows,
+                forward_mode=ForwardMode.DECODE if own_rows > 0 else ForwardMode.IDLE,
+                output_layout=None,
+                gather_ids=gather_map[rank] if narrow else None,
+                draft_narrowing=(object() if (narrow and own_rows > 0) else None),
+                all_decode_or_idle=True,
+                global_num_tokens=row_counts,
+                global_bs=narrow_counts if narrow else row_counts,
+                query_shard=None,
+            )
+
+        # 1. Attention-DP + Head-TP Decode (rank 1 idle enters via forward_idle_attn).
+        ctx_dec = make_dp_ctx(narrow=False)
+        if own_rows > 0:
+            expected = ref(positions, hidden, ctx_dec, comm)
+            actual = sharded(positions, hidden, ctx_dec, comm)
+            torch.testing.assert_close(actual, expected, atol=1e-4, rtol=1e-4)
+        else:
+            idle_layer.forward_idle_attn(positions, hidden, ctx_dec, None)
+            assert sharded.attn_mqa.calls_by_heads[_GLOO_NUM_HEADS] == 0
+
+        # 2. Attention-DP + Head-TP + LM-Head-TP NextN Step-0 Narrowing across
+        # active + idle ranks, driven end-to-end through real
+        # GlmMoeDsaForCausalLMNextN.forward + ParallelLMHead + LogitsProcessor
+        # (dp_lm_head_tp=True) so idle rank 1 (draft_narrowing=None) exercises
+        # both the decoder and LM-head collective sizing gates.
+        ctx_narrow = make_dp_ctx(narrow=True)
+        vocab_size = 64
+        head_gen = torch.Generator().manual_seed(31)
+        full_lm_head_w = torch.randn(vocab_size, _GLOO_HIDDEN, generator=head_gen) / (
+            _GLOO_HIDDEN**0.5
+        )
+        shard_v = vocab_size // _GLOO_WORLD
+        lm_cfg = SimpleNamespace(vocab_size=vocab_size, hidden_size=_GLOO_HIDDEN)
+
+        draft = GlmMoeDsaForCausalLMNextN.__new__(GlmMoeDsaForCausalLMNextN)
+        nn.Module.__init__(draft)
+        draft.mapping = dp_head_tp
+        draft.lm_head = ParallelLMHead(
+            vocab_size,
+            _GLOO_HIDDEN,
+            params_dtype=torch.float32,
+            tp_rank=dp_head_tp.lm_head.tp_rank,
+            tp_size=dp_head_tp.lm_head.tp_size,
+            tp_group=dp_head_tp.lm_head.tp_group,
+        )
+        with torch.no_grad():
+            draft.lm_head.weight.copy_(
+                full_lm_head_w[rank * shard_v : (rank + 1) * shard_v]
+            )
+        draft.logits_processor = LogitsProcessor(
+            lm_cfg,
+            skip_all_gather=True,
+            do_argmax=True,
+            tp_rank=dp_head_tp.lm_head.tp_rank,
+            tp_size=dp_head_tp.lm_head.tp_size,
+            tp_group=dp_head_tp.lm_head.tp_group,
+            attn_tp_size=dp_head_tp.attn.tp_size,
+            dp_lm_head_tp=True,
+        )
+        draft.logits_processor.prepare_communication(draft.lm_head)
+
+        expected_narrow_holder: list[torch.Tensor] = []
+
+        def run_nextn_model(_ids, pos, c, captured_hidden_states=None):
+            if own_rows > 0:
+                actual_n = sharded(pos, hidden, c, comm)
+                assert tuple(actual_n.shape) == (c.bs, _GLOO_HIDDEN)
+                expected_n = ref(pos, hidden, c, comm)
+                torch.testing.assert_close(actual_n, expected_n, atol=1e-4, rtol=1e-4)
+                expected_narrow_holder.append(expected_n)
+                return actual_n, None
+            idle_layer.forward_idle_attn(pos, hidden, c, None)
+            assert sharded.attn_mqa.calls_by_heads[_GLOO_NUM_HEADS] == 0
+            return hidden, None
+
+        draft.model = run_nextn_model
+        out_n = draft.forward(
+            ctx_narrow,
+            torch.zeros(own_rows, dtype=torch.long),
+            positions,
+        )
+        assert tuple(out_n.next_token_logits.shape) == (ctx_narrow.bs, vocab_size)
+        assert tuple(out_n.next_token_ids.shape) == (ctx_narrow.bs,)
+        if own_rows > 0:
+            expected_logits = expected_narrow_holder[0] @ full_lm_head_w.T
+            torch.testing.assert_close(
+                out_n.next_token_logits, expected_logits, atol=1e-4, rtol=1e-4
+            )
+            assert torch.equal(
+                out_n.next_token_ids, torch.argmax(expected_logits, dim=-1)
+            )
+        dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("tp_batch_invariant", ["none", "attn"])
+@pytest.mark.parametrize("lengths", [[4, 3], [2, 1]])
+def test_glm_moe_dsa_qcp_head_tp_gloo_matches_head_replicated(
+    tmp_path, tp_batch_invariant: str, lengths: list[int]
+) -> None:
+    """Real 4-rank gloo parity for QCP Target Extend, NextN Narrowing, and NextN Decode."""
+    mp.spawn(
+        _gloo_qcp_worker,
+        args=((tmp_path / "rv").as_uri(), tp_batch_invariant, lengths),
+        nprocs=_GLOO_WORLD,
+        join=True,
+    )
+
+
+@pytest.mark.parametrize("tp_batch_invariant", ["none", "attn"])
+def test_glm_moe_dsa_dp_head_tp_gloo_matches_head_replicated(
+    tmp_path, tp_batch_invariant: str
+) -> None:
+    """Real 4-rank gloo parity for Attention-DP + Head-TP Decode and NextN Narrowing."""
+    mp.spawn(
+        _gloo_dp_worker,
+        args=((tmp_path / "rv").as_uri(), tp_batch_invariant),
+        nprocs=_GLOO_WORLD,
+        join=True,
+    )
 
 
 def test_dsa_backend_identity_workspace_slots_cache_and_reuse(

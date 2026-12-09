@@ -345,16 +345,22 @@ def test_decode_topk_fork_construction_gating(
         "num_extends",
         "bs",
         "decode_topk",
+        "has_placement",
+        "takes_owned",
         "expect_enable",
     ),
     [
-        (False, False, 0, 4, None, True),
-        (False, False, 1, 4, None, False),
-        (False, False, 0, 0, None, False),
-        (True, False, 0, 4, None, False),
-        (True, True, 0, 4, None, True),
-        (True, True, 0, 4, object(), False),
-        (True, True, 1, 4, None, False),
+        (False, False, 0, 4, None, False, False, True),
+        (False, False, 1, 4, None, False, False, False),
+        (False, False, 0, 0, None, False, False, False),
+        (True, False, 0, 4, None, False, False, False),
+        (True, True, 0, 4, None, False, False, True),
+        (True, True, 0, 4, object(), False, False, False),
+        (True, True, 1, 4, None, False, False, False),
+        # KVP>1 (placement is not None): only fork when owned decode top-k is active.
+        (False, False, 0, 4, None, True, False, False),
+        (False, False, 0, 4, None, True, True, True),
+        (True, True, 0, 4, None, True, True, False),
     ],
 )
 def test_forward_opens_decode_topk_fork_scope_with_exact_enable_condition(
@@ -363,6 +369,8 @@ def test_forward_opens_decode_topk_fork_scope_with_exact_enable_condition(
     num_extends: int,
     bs: int,
     decode_topk: object | None,
+    has_placement: bool,
+    takes_owned: bool,
     expect_enable: bool,
 ) -> None:
     """GlmMoeDsaAttention.forward wraps forward_dsa_core in decode_topk_fork.scope."""
@@ -374,6 +382,8 @@ def test_forward_opens_decode_topk_fork_scope_with_exact_enable_condition(
     attn.qk_rope_head_dim = 2
     attn.skip_indexer_topk = skip_indexer_topk
     attn.is_nextn = is_nextn
+    attn.owned_decode_topk = not is_nextn
+    attn.attn_mqa = None
 
     scope_calls: list[bool] = []
     core_inside_scope: list[bool] = []
@@ -407,12 +417,17 @@ def test_forward_opens_decode_topk_fork_scope_with_exact_enable_condition(
     attn.forward_dsa_core = fake_core
 
     share = SparseTopKShare(decode=decode_topk)
+    placement_obj = object() if has_placement else None
     ctx = SimpleNamespace(
         num_extends=num_extends,
         bs=bs,
         draft_narrowing=None,
         query_shard=None,
-        attn_backend=SimpleNamespace(sparse_topk=share),
+        attn_backend=SimpleNamespace(
+            sparse_topk=share,
+            cache_placement=lambda _layer: placement_obj,
+            takes_owned_decode_topk=lambda _layer: takes_owned,
+        ),
     )
     comm = SimpleNamespace(pre_attn_comm=lambda x, _ctx: x)
     hidden = torch.ones((2, 8), dtype=torch.bfloat16)
@@ -422,7 +437,6 @@ def test_forward_opens_decode_topk_fork_scope_with_exact_enable_condition(
     torch.testing.assert_close(out, hidden)
     assert scope_calls == [expect_enable]
     assert core_inside_scope == [True]
-
 
 def test_forward_empty_batch_returns_before_fork_scope() -> None:
     attn = GlmMoeDsaAttention.__new__(GlmMoeDsaAttention)

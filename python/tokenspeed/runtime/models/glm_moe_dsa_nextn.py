@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Iterator
+from contextlib import nullcontext
 from dataclasses import replace
 
 import torch
@@ -190,7 +191,12 @@ class GlmMoeDsaForCausalLMNextN(DeepseekNextNWeights, GlmMoeDsaForCausalLM):
             if ctx.query_shard is not None and ctx.query_shard.size > 1
             else None
         )
-        with report_collective_sizing(ctx, ctx.bs, ctx.global_bs):
+        sizing = (
+            report_collective_sizing(ctx, ctx.bs, ctx.global_bs)
+            if ctx.draft_narrowing is not None
+            else nullcontext()
+        )
+        with sizing:
             hidden_states, _ = self.model(
                 input_ids,
                 positions,

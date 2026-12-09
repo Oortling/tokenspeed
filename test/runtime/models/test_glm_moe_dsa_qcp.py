@@ -1,0 +1,1335 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+"""Unit tests for GLM-MoE-DSA (GLM-5.3) Query Context Parallelism (QCP)."""
+
+from __future__ import annotations
+
+import os
+import sys
+from types import SimpleNamespace
+
+import pytest
+import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
+from torch import nn
+
+# CI Registration (parsed via AST, runtime no-op)
+sys.path.insert(
+    0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+)
+from ci_system.ci_register import register_cuda_ci
+
+register_cuda_ci(est_time=15, suite="runtime-1gpu")
+
+from tokenspeed.runtime.distributed.comm_manager import (
+    CommManager,
+    head_tp_row_counts,
+)
+from tokenspeed.runtime.distributed.comm_ops import token_all_gather
+from tokenspeed.runtime.distributed.mapping import Mapping
+from tokenspeed.runtime.execution.context import (
+    ForwardContext,
+    report_collective_sizing,
+)
+from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+from tokenspeed.runtime.execution.query_shard import QueryShardPlan
+from tokenspeed.runtime.layers import rotary_embedding, vocab_parallel_embedding
+from tokenspeed.runtime.layers.attention.backends.base import SparseTopKShare
+from tokenspeed.runtime.layers.attention.backends.paged.dsa import (
+    DSAQueryShardMetadata,
+    QueryShardHistoryGroup,
+)
+from tokenspeed.runtime.layers.linear import ReplicatedLinear
+from tokenspeed.runtime.layers.logits_processor import LogitsProcessor
+from tokenspeed.runtime.layers.vocab_parallel_embedding import (
+    ParallelLMHead,
+    VocabParallelEmbedding,
+)
+from tokenspeed.runtime.models import glm5, glm_moe_dsa_nextn
+from tokenspeed.runtime.models.deepseek_v3 import _prepare_mla_kv_b_proj_weights
+from tokenspeed.runtime.models.glm5 import (
+    GlmDsaDecodeTopK,
+    GlmDsaIndexer,
+    GlmDsaIndexerOutput,
+    GlmDsaPrefillTopK,
+    GlmMoeDsaAttention,
+    GlmMoeDsaDecoderLayer,
+    GlmMoeDsaModel,
+)
+from tokenspeed.runtime.models.glm_moe_dsa_nextn import (
+    GlmMoeDsaForCausalLMNextN,
+    GlmMoeDsaModelNextN,
+)
+from tokenspeed.runtime.utils.env import global_server_args_dict
+
+
+@pytest.fixture(autouse=True)
+def _isolate_runtime_globals(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(rotary_embedding, "_ROPE_DICT", {})
+    monkeypatch.setitem(global_server_args_dict, "tp_batch_invariant", "none")
+    monkeypatch.setitem(global_server_args_dict, "numerics", "auto")
+    monkeypatch.setitem(global_server_args_dict, "indexer_logits_dtype", "float32")
+    monkeypatch.setitem(global_server_args_dict, "dsa_slot_order", "selection")
+    monkeypatch.setitem(global_server_args_dict, "logprob_order", "torch")
+    monkeypatch.setitem(
+        global_server_args_dict, "deepseek_v4_indexer_prefill_max_logits_mb", 64
+    )
+
+
+def _tiny_config(
+    *,
+    num_hidden_layers: int = 2,
+    indexer_types: list[str] | None = None,
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        hidden_size=32,
+        intermediate_size=64,
+        moe_intermediate_size=32,
+        num_hidden_layers=num_hidden_layers,
+        num_attention_heads=4,
+        num_key_value_heads=4,
+        qk_nope_head_dim=8,
+        qk_rope_head_dim=8,
+        v_head_dim=16,
+        q_lora_rank=16,
+        kv_lora_rank=8,
+        rms_norm_eps=1e-5,
+        hidden_act="silu",
+        max_position_embeddings=64,
+        rope_theta=10000.0,
+        rope_scaling=None,
+        n_routed_experts=4,
+        n_shared_experts=1,
+        num_experts_per_tok=2,
+        n_group=1,
+        topk_group=1,
+        routed_scaling_factor=1.0,
+        topk_method="noaux_tc",
+        scoring_func="sigmoid",
+        norm_topk_prob=True,
+        first_k_dense_replace=2,
+        moe_layer_freq=1,
+        index_topk=4,
+        index_n_heads=2,
+        index_head_dim=16,
+        indexer_rope_interleave=False,
+        indexer_types=indexer_types,
+    )
+
+
+def _qcp_mapping(
+    rank: int,
+    world_size: int = 4,
+    *,
+    qcp: bool = True,
+    head_tp: bool = False,
+) -> Mapping:
+    return Mapping(
+        rank=rank,
+        world_size=world_size,
+        attn_tp_size=world_size,
+        attn_qcp_size=world_size if qcp else 1,
+        attn_head_tp_size=world_size if head_tp else None,
+        dense_tp_size=world_size,
+        moe_tp_size=world_size,
+        nprocs_per_node=world_size,
+    )
+
+
+def _make_attention(
+    *,
+    mapping: Mapping,
+    layer_id: int = 0,
+    is_nextn: bool = False,
+    indexer_types: list[str] | None = None,
+    index_topk: int = 4,
+) -> GlmMoeDsaAttention:
+    config = _tiny_config(indexer_types=indexer_types)
+    config.index_topk = index_topk
+    return GlmMoeDsaAttention(
+        config=config,
+        mapping=mapping,
+        hidden_size=config.hidden_size,
+        num_heads=config.num_attention_heads,
+        qk_nope_head_dim=config.qk_nope_head_dim,
+        qk_rope_head_dim=config.qk_rope_head_dim,
+        v_head_dim=config.v_head_dim,
+        q_lora_rank=config.q_lora_rank,
+        kv_lora_rank=config.kv_lora_rank,
+        max_position_embeddings=config.max_position_embeddings,
+        layer_id=layer_id,
+        is_nextn=is_nextn,
+    )
+
+
+def _make_query_shard_metadata(
+    plan: QueryShardPlan,
+    *,
+    extend_lens: list[int],
+    prefix_lens: list[int],
+    group_slices: list[slice],
+) -> DSAQueryShardMetadata:
+    history_lens = [p + e for p, e in zip(prefix_lens, extend_lens)]
+    groups: list[QueryShardHistoryGroup] = []
+    local_start = 0
+    row_base = 0
+    for req_slice in group_slices:
+        rows = sum(history_lens[req_slice])
+        local_rows = sum(plan.local_rows_per_request[req_slice])
+        groups.append(
+            QueryShardHistoryGroup(
+                requests=req_slice,
+                row_base=row_base,
+                rows=rows,
+                local_query=slice(local_start, local_start + local_rows),
+                gather=None,
+            )
+        )
+        local_start += local_rows
+        row_base += rows
+    return DSAQueryShardMetadata(plan=plan, groups=tuple(groups))
+
+
+@pytest.mark.parametrize("qcp", [False, True])
+@pytest.mark.parametrize("is_nextn", [False, True])
+def test_decoder_layer_comm_manager_follows_mapping_has_qcp(
+    qcp: bool, is_nextn: bool
+) -> None:
+    """GlmMoeDsaDecoderLayer constructs CommManager(query_sharded=mapping.attn.has_qcp)."""
+    config = _tiny_config()
+    mapping = _qcp_mapping(rank=0, world_size=4, qcp=qcp)
+    layer = GlmMoeDsaDecoderLayer(
+        config=config,
+        layer_id=0,
+        mapping=mapping,
+        quant_config=None,
+        is_nextn=is_nextn,
+    )
+    assert layer.comm_manager.query_sharded is qcp
+    assert layer.self_attn.is_nextn is is_nextn
+
+
+@pytest.mark.parametrize("with_shard", [False, True])
+def test_target_and_nextn_models_forward_query_shard_to_embed_tokens(
+    with_shard: bool,
+) -> None:
+    """Both GlmMoeDsaModel and GlmMoeDsaModelNextN pass query_shard=ctx.query_shard."""
+    plan = (
+        QueryShardPlan.from_forward(
+            total_tokens=6, input_lengths=[6], size=4, rank=0, device="cpu"
+        )
+        if with_shard
+        else None
+    )
+    rows = plan.local_rows if plan is not None else 6
+    input_ids = torch.arange(rows, dtype=torch.long)
+    positions = torch.arange(rows, dtype=torch.long)
+    ctx = SimpleNamespace(
+        forward_mode=ForwardMode.EXTEND,
+        query_shard=plan,
+        target_capture_sink=None,
+    )
+
+    # 1. Target GlmMoeDsaModel.forward
+    seen_target_shards: list = []
+    model = GlmMoeDsaModel.__new__(GlmMoeDsaModel)
+    nn.Module.__init__(model)
+    model.layers_to_capture = set()
+    model._dflash_capture_idx_map = {}
+
+    def target_embed(ids, *, query_shard=None):
+        seen_target_shards.append(query_shard)
+        return torch.ones((ids.shape[0], 4), dtype=torch.float32)
+
+    class _PassLayer(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.comm_manager = SimpleNamespace(
+                final_norm=lambda h, r, _ctx, _norm: (h, r)
+            )
+
+        def forward(self, pos, hidden, _ctx, residual, aux_hidden_states=None):
+            del pos, _ctx, aux_hidden_states
+            return hidden + 1.0, residual
+
+    model.embed_tokens = target_embed
+    model.layers = nn.ModuleList([_PassLayer()])
+    model.norm = nn.Identity()
+
+    out, aux = model(input_ids, positions, ctx)
+    assert seen_target_shards == [plan]
+    assert aux is None
+    assert out.shape == (rows, 4)
+
+    # 2. NextN GlmMoeDsaModelNextN.forward
+    seen_nextn_shards: list = []
+    nextn = GlmMoeDsaModelNextN.__new__(GlmMoeDsaModelNextN)
+    nn.Module.__init__(nextn)
+
+    def nextn_embed(ids, *, query_shard=None):
+        seen_nextn_shards.append(query_shard)
+        return torch.ones((ids.shape[0], 4), dtype=torch.float32)
+
+    nextn.embed_tokens = nextn_embed
+    nextn.enorm = nn.Identity()
+    nextn.hnorm = nn.Identity()
+    nextn.eh_proj = nn.Linear(8, 4, bias=False)
+    nextn.decoder = _PassLayer()
+    nextn.shared_head = nn.Module()
+    nextn.shared_head.norm = nn.Identity()
+
+    nextn_out, nextn_extra = nextn(
+        input_ids,
+        positions,
+        ctx,
+        captured_hidden_states=torch.ones((rows, 4), dtype=torch.float32),
+    )
+    assert seen_nextn_shards == [plan]
+    assert nextn_extra is None
+    assert nextn_out.shape == (rows, 4)
+
+
+def test_empty_qcp_shard_joins_collectives_and_skips_zero_row_projections(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Rank with local_rows == 0 under QCP skips 0-row GEMMs yet joins every collective."""
+    # 3 tokens across 4 ranks -> row_counts == (1, 1, 1, 0); rank 3 is empty.
+    plan = QueryShardPlan.from_forward(
+        total_tokens=3, input_lengths=[3], size=4, rank=3, device="cpu"
+    )
+    assert plan.row_counts == (1, 1, 1, 0)
+    assert plan.local_rows == 0
+
+    mapping = _qcp_mapping(rank=3, world_size=4, qcp=True, head_tp=False)
+    attn = _make_attention(mapping=mapping, layer_id=0, index_topk=2)
+
+    class _FailModule(nn.Module):
+        def forward(self, *_args, **_kwargs):
+            raise AssertionError("0-row projection must not run on an empty QCP shard")
+
+    attn.fused_qkv_a_proj_with_mqa = _FailModule()
+    attn.fused_qk_layernorm = _FailModule()
+    attn.q_b_proj = _FailModule()
+    attn.o_proj = _FailModule()
+    attn.indexer.wq_b = _FailModule()
+    attn.indexer.wk = _FailModule()
+    attn.indexer.weights_proj = _FailModule()
+
+    events: list[str] = []
+
+    def fake_token_all_gather_rows(local_key, group, counts):
+        assert local_key.shape == (0, 16)
+        assert group == mapping.attn.qcp_group
+        assert counts == [1, 1, 1, 0]
+        events.append("index_k_gather")
+        return torch.arange(3 * 16, dtype=local_key.dtype).reshape(3, 16)
+
+    monkeypatch.setattr(glm5, "token_all_gather_rows", fake_token_all_gather_rows)
+    monkeypatch.setattr(
+        glm5,
+        "workspace_topk_to_global_slots",
+        lambda **_kw: (_ for _ in ()).throw(
+            AssertionError("QCP must not map workspace indices to global slots")
+        ),
+    )
+
+    meta = _make_query_shard_metadata(
+        plan, extend_lens=[3], prefix_lens=[5], group_slices=[slice(0, 1)]
+    )
+    share = SparseTopKShare()
+
+    def fake_gather_history_index_k(layer_id, pool, group):
+        del pool, group
+        assert layer_id == 0
+        events.append("history_index_k_gather")
+        return torch.zeros((8, 16), dtype=torch.uint8), torch.ones((8, 1))
+
+    backend = SimpleNamespace(
+        sparse_topk=share,
+        forward_decode_metadata=None,
+        chunked_prefill_metadata=SimpleNamespace(
+            extend_prefix_lens_cpu=torch.tensor([5], dtype=torch.int32),
+            extend_seq_lens_cpu=torch.tensor([3], dtype=torch.int32),
+            page_table=None,
+        ),
+        cache_placement=lambda _layer: None,
+        write_locations=lambda _layer, _mode: torch.tensor(
+            [10, 11, 12], dtype=torch.int64
+        ),
+        require_query_shard_metadata=lambda: meta,
+        gather_history_index_k=fake_gather_history_index_k,
+        forward_sparse_prefill=lambda **kw: (
+            events.append("forward_sparse_prefill"),
+            kw["q"].new_empty(0, attn.num_local_heads * attn.kv_lora_rank),
+        )[1],
+    )
+
+    def fake_set_index_k_buffer(layer_id, slots, keys, write_mask=None, key_norm=None):
+        del write_mask
+        assert layer_id == 0
+        assert slots.tolist() == [10, 11, 12]
+        assert keys.shape == (3, 16)
+        assert key_norm is None
+        events.append("set_index_k_buffer")
+
+    pool = SimpleNamespace(
+        index_k_page_size=64,
+        index_k_format="fp8_scaled",
+        set_index_k_buffer=fake_set_index_k_buffer,
+    )
+    attn.forward_absorb_qkv_proj = lambda q, latent, pos, ctx, locs, **kw: (
+        events.append("forward_absorb_qkv_proj"),
+        assert_empty_qkv_args(q, latent, pos, locs, kw),
+    )[1]
+
+    def assert_empty_qkv_args(q, latent, pos, locs, kw):
+        assert q.shape[0] == 0 and latent.shape[0] == 0 and pos.shape[0] == 0
+        assert locs.tolist() == [10, 11, 12]
+        assert kw.get("cache_num_tokens") is None
+        return q.new_empty(
+            0, attn.num_local_heads, attn.kv_lora_rank + attn.qk_rope_head_dim
+        )
+
+    ctx = ForwardContext(
+        attn_backend=backend,
+        token_to_kv_pool=pool,
+        bs=1,
+        num_extends=1,
+        input_num_tokens=3,
+        forward_mode=ForwardMode.EXTEND,
+        output_layout=None,
+        draft_narrowing=None,
+        query_shard=plan,
+    )
+    comm = SimpleNamespace(pre_attn_comm=lambda x, _ctx: x)
+
+    out = attn.forward(
+        torch.empty(0, dtype=torch.long),
+        torch.empty((0, 32), dtype=torch.bfloat16),
+        ctx,
+        comm,
+    )
+    assert out.shape == (0, 32)
+    assert events == [
+        "index_k_gather",
+        "set_index_k_buffer",
+        "history_index_k_gather",
+        "forward_absorb_qkv_proj",
+        "forward_sparse_prefill",
+    ]
+
+
+@pytest.mark.parametrize("with_key_norm", [False, True])
+def test_index_k_write_gathers_and_reorders_to_span_order_across_qcp_ranks(
+    monkeypatch: pytest.MonkeyPatch, with_key_norm: bool
+) -> None:
+    """QCP index-K write applies local key_norm, gathers over qcp_group, and restores span order."""
+    extend_lens = [4, 1, 5]
+    total = sum(extend_lens)
+    world = 4
+    plans = [
+        QueryShardPlan.from_forward(
+            total_tokens=total,
+            input_lengths=extend_lens,
+            size=world,
+            rank=r,
+            device="cpu",
+        )
+        for r in range(world)
+    ]
+    full_span_keys = (
+        torch.arange(total * 16, dtype=torch.bfloat16).reshape(total, 16) + 1.0
+    )
+    key_norm_fn = (lambda x: x * 2.0) if with_key_norm else None
+    expected_written = full_span_keys * 2.0 if with_key_norm else full_span_keys
+
+    # Simulate all-gather across the 4 ranks.
+    sent: dict[int, torch.Tensor] = {}
+    written_by_rank: dict[int, torch.Tensor] = {}
+
+    for pass_idx in (0, 1):
+        for rank in range(world):
+            mapping = _qcp_mapping(rank=rank, world_size=world, qcp=True, head_tp=False)
+            attn = _make_attention(mapping=mapping, layer_id=0, index_topk=16)
+            plan = plans[rank]
+            local_keys = full_span_keys[plan.local_row_ids].contiguous()
+
+            def fake_gather(local_key, group, counts, *, _rank=rank):
+                assert group == mapping.attn.qcp_group
+                assert counts == list(plan.row_counts)
+                sent[_rank] = local_key.clone()
+                if len(sent) == world:
+                    return torch.cat([sent[r] for r in range(world)], dim=0)
+                return torch.zeros((total, 16), dtype=local_key.dtype)
+
+            monkeypatch.setattr(glm5, "token_all_gather_rows", fake_gather)
+
+            class _StubIndexer(nn.Module):
+                def __init__(self, lk):
+                    super().__init__()
+                    self._lk = lk
+                    self.weights_softmax_scale = 1.0
+
+                def forward(self, h, qn, pos):
+                    del qn, pos
+                    return GlmDsaIndexerOutput(
+                        query=torch.zeros((h.shape[0], 2, 16), dtype=torch.bfloat16),
+                        key=self._lk,
+                        weights=torch.zeros((h.shape[0], 2), dtype=torch.bfloat16),
+                        key_norm=key_norm_fn,
+                    )
+
+            class _StubQB(nn.Module):
+                def forward(self, qn):
+                    return (
+                        torch.zeros((qn.shape[0], 4 * 16), dtype=torch.bfloat16),
+                        None,
+                    )
+
+            attn.indexer = _StubIndexer(local_keys)
+            attn.q_b_proj = _StubQB()
+            attn.forward_dsa_sparse_prefill = lambda *a, **kw: None
+
+            meta = _make_query_shard_metadata(
+                plan,
+                extend_lens=extend_lens,
+                prefix_lens=[0, 0, 0],
+                group_slices=[slice(0, 3)],
+            )
+            backend = SimpleNamespace(
+                sparse_topk=SparseTopKShare(),
+                forward_decode_metadata=None,
+                chunked_prefill_metadata=SimpleNamespace(
+                    extend_prefix_lens_cpu=torch.tensor([0, 0, 0], dtype=torch.int32),
+                    extend_seq_lens_cpu=torch.tensor(extend_lens, dtype=torch.int32),
+                    page_table=None,
+                ),
+                cache_placement=lambda _layer: None,
+                write_locations=lambda _layer, _mode: torch.arange(
+                    total, dtype=torch.int64
+                ),
+                require_query_shard_metadata=lambda: meta,
+            )
+
+            def record_write(
+                layer_id, slots, keys, write_mask=None, key_norm=None, _r=rank
+            ):
+                del layer_id, slots, write_mask
+                assert key_norm is None
+                written_by_rank[_r] = keys.clone()
+
+            pool = SimpleNamespace(
+                index_k_page_size=64,
+                index_k_format="fp8_scaled",
+                set_index_k_buffer=record_write,
+            )
+            ctx = ForwardContext(
+                attn_backend=backend,
+                token_to_kv_pool=pool,
+                bs=3,
+                num_extends=3,
+                input_num_tokens=total,
+                forward_mode=ForwardMode.EXTEND,
+                output_layout=None,
+                draft_narrowing=None,
+                query_shard=plan,
+            )
+            comm = SimpleNamespace(pre_attn_comm=lambda x, _ctx: x)
+            attn.forward_dsa_core(
+                torch.arange(plan.local_rows, dtype=torch.long),
+                torch.zeros((plan.local_rows, 32), dtype=torch.bfloat16),
+                torch.zeros((plan.local_rows, 16), dtype=torch.bfloat16),
+                torch.zeros((plan.local_rows, 16), dtype=torch.bfloat16),
+                ctx,
+                comm,
+            )
+        if pass_idx == 1:
+            for rank in range(world):
+                torch.testing.assert_close(written_by_rank[rank], expected_written)
+
+
+@pytest.mark.parametrize("index_k_format", ["fp8_scaled", "bf16"])
+def test_query_shard_prefill_topk_multi_group_row_base_and_shared_reuse(
+    monkeypatch: pytest.MonkeyPatch, index_k_format: str
+) -> None:
+    """Multi-group QCP top-k shifts by row_base, takes local <=topk fast path, and reuses on shared layers."""
+    # Group 0: req 0 (prefix=0, extend=2 -> history=2, row_base=0, all <= topk=3!)
+    # Group 1: req 1 (prefix=4, extend=4 -> history=8, row_base=2, > topk=3!)
+    extend_lens = [2, 4]
+    prefix_lens = [0, 4]
+    total = sum(extend_lens)
+    topk = 3
+
+    # Rank 1 owns zigzag rows from both requests (or test across all 4 ranks).
+    for rank in range(4):
+        plan = QueryShardPlan.from_forward(
+            total_tokens=total,
+            input_lengths=extend_lens,
+            size=4,
+            rank=rank,
+            device="cpu",
+        )
+        mapping = _qcp_mapping(rank=rank, world_size=4, qcp=True, head_tp=False)
+        full_layer0 = _make_attention(
+            mapping=mapping,
+            layer_id=0,
+            indexer_types=["full", "shared", "full"],
+            index_topk=topk,
+        )
+        shared_layer1 = _make_attention(
+            mapping=mapping,
+            layer_id=1,
+            indexer_types=["full", "shared", "full"],
+            index_topk=topk,
+        )
+        full_layer2 = _make_attention(
+            mapping=mapping,
+            layer_id=2,
+            indexer_types=["full", "shared", "full"],
+            index_topk=topk,
+        )
+        assert not full_layer0.skip_indexer_topk
+        assert shared_layer1.skip_indexer_topk and shared_layer1.indexer is None
+        assert not full_layer2.skip_indexer_topk
+
+        meta = _make_query_shard_metadata(
+            plan,
+            extend_lens=extend_lens,
+            prefix_lens=prefix_lens,
+            group_slices=[slice(0, 1), slice(1, 2)],
+        )
+        gather_calls: list[tuple[int, int]] = []
+        scorer_calls: list[dict] = []
+
+        def fake_gather_history_index_k(layer_id, _pool, group):
+            gather_calls.append((layer_id, group.row_base))
+            if index_k_format == "fp8_scaled":
+                return (
+                    torch.zeros((group.rows, 16), dtype=torch.uint8),
+                    torch.ones((group.rows, 1), dtype=torch.float32),
+                )
+            return torch.zeros((group.rows, 16), dtype=torch.bfloat16), None
+
+        def fake_dsa_prefill_topk(
+            q,
+            weights,
+            kv_workspace_slots,
+            row_starts,
+            row_ends,
+            *,
+            topk: int,
+            out=None,
+            lens_out=None,
+            **kw,
+        ):
+            del weights
+            assert kv_workspace_slots.dtype == torch.int64
+            assert torch.equal(
+                kv_workspace_slots,
+                torch.arange(kv_workspace_slots.numel(), dtype=torch.int64),
+            )
+            if index_k_format == "fp8_scaled":
+                assert kw.get("index_k_fp8") is not None
+                assert kw.get("index_k_scale") is not None
+                assert kw.get("index_k_bf16") is None
+            else:
+                assert kw.get("index_k_bf16") is not None
+                assert kw.get("index_k_fp8") is None
+                assert kw.get("index_k_scale") is None
+            scorer_calls.append(
+                {
+                    "rows": q.shape[0],
+                    "starts": row_starts.tolist(),
+                    "ends": row_ends.tolist(),
+                }
+            )
+            # Emit group-local indices [end - 2, end - 1, -1] to verify +row_base & -1 sentinel.
+            vals = torch.stack(
+                (row_ends - 2, row_ends - 1, torch.full_like(row_ends, -1)), dim=1
+            )[:, :topk]
+            lens = torch.full_like(row_ends, 2)
+            out.copy_(vals)
+            lens_out.copy_(lens)
+            return out, lens_out
+
+        monkeypatch.setattr(glm5, "dsa_prefill_topk", fake_dsa_prefill_topk)
+
+        share = SparseTopKShare()
+        backend = SimpleNamespace(
+            sparse_topk=share,
+            chunked_prefill_metadata=SimpleNamespace(
+                extend_prefix_lens_cpu=torch.tensor(prefix_lens, dtype=torch.int32),
+                extend_seq_lens_cpu=torch.tensor(extend_lens, dtype=torch.int32),
+                page_table=None,
+            ),
+            cache_placement=lambda _layer: None,
+            require_query_shard_metadata=lambda: meta,
+            gather_history_index_k=fake_gather_history_index_k,
+            identity_workspace_slots=lambda rows, device: torch.arange(
+                rows, device=device, dtype=torch.int64
+            ),
+        )
+        pool = SimpleNamespace(index_k_page_size=64, index_k_format=index_k_format)
+        ctx = SimpleNamespace(
+            attn_backend=backend,
+            token_to_kv_pool=pool,
+            bs=2,
+            num_extends=2,
+            input_num_tokens=total,
+            forward_mode=ForwardMode.EXTEND,
+            query_shard=plan,
+        )
+        idx_out = GlmDsaIndexerOutput(
+            query=torch.zeros((plan.local_rows, 2, 16), dtype=torch.bfloat16),
+            key=torch.zeros((plan.local_rows, 16), dtype=torch.bfloat16),
+            weights=torch.zeros((plan.local_rows, 2), dtype=torch.bfloat16),
+        )
+
+        # Layer 0 (full): joins BOTH group gathers; group 0 takes local <=topk fast path!
+        rec0 = full_layer0._compute_prefill_topk_indices(idx_out, ctx, plan.local_rows)
+        share.prefill = rec0
+        assert gather_calls == [(0, 0), (0, 2)]
+        # Group 0 has max cand 2 <= topk=3, so scorer runs ONLY on group 1 (if rank has rows there).
+        g0 = meta.groups[0].local_query
+        g1 = meta.groups[1].local_query
+        if g1.stop > g1.start:
+            assert len(scorer_calls) == 1
+            assert scorer_calls[0]["starts"] == [0] * (g1.stop - g1.start)
+        else:
+            assert scorer_calls == []
+
+        # Verify global history-workspace row indices:
+        # Req 0 (group 0, row_base=0): row 0 -> [0,-1,-1], row 1 -> [0,1,-1]
+        # Req 1 (group 1, row_base=2): global ends are [7,8,9,10], local ends [5,6,7,8]
+        #   scorer emitted [local_end-2, local_end-1, -1] -> shifted +2 -> [global_end-2, global_end-1, -1]!
+        local_ids = plan.local_row_ids_cpu.tolist()
+        for local_i, span_row in enumerate(local_ids):
+            if span_row == 0:
+                assert rec0.workspace_indices[local_i].tolist() == [0, -1, -1]
+                assert int(rec0.topk_lens[local_i]) == 1
+            elif span_row == 1:
+                assert rec0.workspace_indices[local_i].tolist() == [0, 1, -1]
+                assert int(rec0.topk_lens[local_i]) == 2
+            else:
+                req1_pos = (
+                    span_row - 2
+                )  # 0..3 -> candidate len 5..8 -> global end 7..10
+                global_end = 2 + 4 + req1_pos + 1
+                assert rec0.workspace_indices[local_i].tolist() == [
+                    global_end - 2,
+                    global_end - 1,
+                    -1,
+                ]
+                assert int(rec0.topk_lens[local_i]) == 2
+
+        # Layer 1 (shared): passes workspace_indices directly without touching indexer/gather/slot map!
+        monkeypatch.setattr(
+            glm5,
+            "workspace_topk_to_global_slots",
+            lambda **_kw: (_ for _ in ()).throw(AssertionError("must skip slot map")),
+        )
+        seen_topk_slots: list[torch.Tensor] = []
+        shared_layer1.forward_absorb_qkv_proj = lambda q, *a, **kw: q
+        shared_layer1.sparse_prefill_attn_v_proj = (
+            lambda Q, ctx_, out, *, topk_slots, **kw: (
+                seen_topk_slots.append(topk_slots),
+                out,
+            )[1]
+        )
+        shared_layer1.forward_dsa_sparse_prefill(
+            torch.zeros(plan.local_rows, dtype=torch.long),
+            torch.zeros((plan.local_rows, 4 * 16), dtype=torch.bfloat16),
+            torch.zeros((plan.local_rows, 16), dtype=torch.bfloat16),
+            ctx,
+            torch.arange(total, dtype=torch.int64),
+            torch.zeros((plan.local_rows, 4 * 16), dtype=torch.bfloat16),
+            prefill_topk=share.prefill,
+        )
+        assert seen_topk_slots == [rec0.workspace_indices]
+        assert gather_calls == [(0, 0), (0, 2)]  # Zero gathers on shared layer!
+
+        # Layer 2 (second full layer): reuses cached geometry & runs gathers for layer_id=2!
+        rec2 = full_layer2._compute_prefill_topk_indices(idx_out, ctx, plan.local_rows)
+        assert gather_calls == [(0, 0), (0, 2), (2, 0), (2, 2)]
+        torch.testing.assert_close(rec2.workspace_indices, rec0.workspace_indices)
+
+
+def test_query_shard_prefill_topk_global_short_fast_path_skips_all_gathers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When global max_seq_len <= topk, all ranks (and later full layers) skip history gathers."""
+    plan = QueryShardPlan.from_forward(
+        total_tokens=3, input_lengths=[3], size=4, rank=3, device="cpu"
+    )
+    mapping = _qcp_mapping(rank=3, world_size=4, qcp=True, head_tp=False)
+    attn = _make_attention(mapping=mapping, layer_id=0, index_topk=8)
+
+    meta = _make_query_shard_metadata(
+        plan, extend_lens=[3], prefix_lens=[2], group_slices=[slice(0, 1)]
+    )
+    share = SparseTopKShare()
+    backend = SimpleNamespace(
+        sparse_topk=share,
+        chunked_prefill_metadata=SimpleNamespace(
+            extend_prefix_lens_cpu=torch.tensor([2], dtype=torch.int32),
+            extend_seq_lens_cpu=torch.tensor([3], dtype=torch.int32),
+            page_table=None,
+        ),
+        cache_placement=lambda _layer: object(),  # Even with KVP placement!
+        require_query_shard_metadata=lambda: meta,
+        gather_history_index_k=lambda *_a, **_kw: (_ for _ in ()).throw(
+            AssertionError(
+                "gather_history_index_k must not run when max_seq_len <= topk"
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        glm5,
+        "dsa_prefill_topk",
+        lambda *_a, **_kw: (_ for _ in ()).throw(
+            AssertionError("dsa_prefill_topk must not run when max_seq_len <= topk")
+        ),
+    )
+    ctx = SimpleNamespace(
+        attn_backend=backend,
+        token_to_kv_pool=SimpleNamespace(
+            index_k_page_size=64, index_k_format="fp8_scaled"
+        ),
+        bs=1,
+        num_extends=1,
+        input_num_tokens=3,
+        forward_mode=ForwardMode.EXTEND,
+        query_shard=plan,
+    )
+    idx_out = GlmDsaIndexerOutput(
+        query=torch.zeros((0, 2, 16), dtype=torch.bfloat16),
+        key=torch.zeros((0, 16), dtype=torch.bfloat16),
+        weights=torch.zeros((0, 2), dtype=torch.bfloat16),
+    )
+    rec0 = attn._compute_prefill_topk_indices(idx_out, ctx, 0)
+    assert rec0.workspace_indices.shape == (0, 8)
+    assert rec0.max_seq_len == 5
+    share.prefill = rec0
+    # Second full layer hits cached global max_seq_len <= topk fast path directly.
+    rec1 = attn._compute_prefill_topk_indices(idx_out, ctx, 0)
+    assert rec1 is rec0
+
+
+def test_draft_narrowing_uses_local_sampled_index_under_qcp_and_gather_ids_otherwise() -> (
+    None
+):
+    """QCP draft narrowing indexes with local_sampled_index; unsharded uses ctx.gather_ids."""
+    extend_lens = [4, 1, 5]
+    total = sum(extend_lens)
+    global_gather_ids = torch.tensor([3, 4, 9], dtype=torch.long)
+
+    # Under QCP (4 ranks): local_rows is 2 or 3 (< max(global_gather_ids) == 9!).
+    for rank in range(4):
+        plan = QueryShardPlan.from_forward(
+            total_tokens=total,
+            input_lengths=extend_lens,
+            size=4,
+            rank=rank,
+            device="cpu",
+        )
+        attn = GlmMoeDsaAttention.__new__(GlmMoeDsaAttention)
+        nn.Module.__init__(attn)
+        attn.mapping = _qcp_mapping(rank=rank, world_size=4, qcp=True, head_tp=False)
+        attn.has_head_tp = False
+        attn.hidden_size = 8
+        attn.q_lora_rank = 4
+        attn.kv_lora_rank = 4
+        attn.qk_rope_head_dim = 2
+        attn.decode_topk_fork = glm5.StreamFork(None)
+        attn.fused_qkv_a_proj_with_mqa = lambda x, _s, _dt: torch.zeros(
+            (x.shape[0], 10), dtype=torch.bfloat16
+        )
+        attn.fused_qk_layernorm = lambda *, input_q_a, input_kv_a, output_q_a: (
+            output_q_a.copy_(input_q_a)
+        )
+        attn.forward_dsa_core = lambda pos, h, qn, lc, ctx_, cm: h.clone()
+        attn.o_proj = lambda x: (x, None)
+
+        layer = GlmMoeDsaDecoderLayer.__new__(GlmMoeDsaDecoderLayer)
+        nn.Module.__init__(layer)
+
+        local_rows = plan.local_rows
+        hidden = (
+            plan.local_row_ids.to(torch.bfloat16)
+            .unsqueeze(1)
+            .expand(local_rows, 8)
+            .clone()
+        )
+        ctx = SimpleNamespace(
+            num_extends=len(extend_lens),
+            bs=len(extend_lens),
+            forward_mode=ForwardMode.EXTEND,
+            draft_narrowing=object(),
+            gather_ids=global_gather_ids,
+            query_shard=plan,
+        )
+        comm = SimpleNamespace(pre_attn_comm=lambda x, _ctx: x)
+
+        out = attn.forward(torch.arange(local_rows), hidden, ctx, comm)
+        res = layer.narrow_residual(hidden, ctx)
+
+        expected_rows = hidden.index_select(0, plan.local_sampled_index)
+        assert out.shape == (plan.local_sampled_rows, 8)
+        torch.testing.assert_close(out, expected_rows)
+        torch.testing.assert_close(res, expected_rows)
+
+    # Unsharded (query_shard is None): uses ctx.gather_ids unchanged.
+    attn = GlmMoeDsaAttention.__new__(GlmMoeDsaAttention)
+    nn.Module.__init__(attn)
+    attn.mapping = _qcp_mapping(rank=0, world_size=1, qcp=False, head_tp=False)
+    attn.has_head_tp = False
+    attn.hidden_size = 8
+    attn.q_lora_rank = 4
+    attn.kv_lora_rank = 4
+    attn.qk_rope_head_dim = 2
+    attn.decode_topk_fork = glm5.StreamFork(None)
+    attn.fused_qkv_a_proj_with_mqa = lambda x, _s, _dt: torch.zeros(
+        (x.shape[0], 10), dtype=torch.bfloat16
+    )
+    attn.fused_qk_layernorm = lambda *, input_q_a, input_kv_a, output_q_a: (
+        output_q_a.copy_(input_q_a)
+    )
+    attn.forward_dsa_core = lambda pos, h, qn, lc, ctx_, cm: h.clone()
+    attn.o_proj = lambda x: (x, None)
+    layer = GlmMoeDsaDecoderLayer.__new__(GlmMoeDsaDecoderLayer)
+    nn.Module.__init__(layer)
+
+    hidden_full = (
+        torch.arange(total, dtype=torch.bfloat16).unsqueeze(1).expand(total, 8).clone()
+    )
+    ctx_unsharded = SimpleNamespace(
+        num_extends=len(extend_lens),
+        bs=len(extend_lens),
+        forward_mode=ForwardMode.EXTEND,
+        draft_narrowing=object(),
+        gather_ids=global_gather_ids,
+        query_shard=None,
+    )
+    comm = SimpleNamespace(pre_attn_comm=lambda x, _ctx: x)
+    out = attn.forward(torch.arange(total), hidden_full, ctx_unsharded, comm)
+    res = layer.narrow_residual(hidden_full, ctx_unsharded)
+    torch.testing.assert_close(out, hidden_full.index_select(0, global_gather_ids))
+    torch.testing.assert_close(res, hidden_full.index_select(0, global_gather_ids))
+
+
+def test_nextn_forward_gathers_narrowed_sampled_rows_and_marks_logits_selected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """NextN Step 0 under QCP gathers narrowed sampled rows in request order and sets logits_rows_selected."""
+    extend_lens = [3, 4]  # global sampled rows are 2 (req 0) and 6 (req 1)
+    plans = [
+        QueryShardPlan.from_forward(
+            total_tokens=sum(extend_lens),
+            input_lengths=extend_lens,
+            size=4,
+            rank=r,
+            device="cpu",
+        )
+        for r in range(4)
+    ]
+    # Unique vector per global token row, then per-rank narrowed sampled rows.
+    full_hidden = (
+        torch.arange(1, 8, dtype=torch.bfloat16).unsqueeze(1).expand(7, 8).clone()
+    )
+    per_rank_narrowed = [
+        full_hidden.index_select(0, p.local_row_ids).index_select(
+            0, p.local_sampled_index
+        )
+        for p in plans
+    ]
+    # Verify our batch has both active and empty sampled-row ranks.
+    assert any(p.local_sampled_rows == 0 for p in plans)
+    assert any(p.local_sampled_rows > 0 for p in plans)
+
+    expected_request_order = full_hidden.index_select(
+        0, torch.tensor([2, 6], dtype=torch.long)
+    )
+    gather_calls: list[tuple[int, tuple[int, ...], list[int]]] = []
+
+    def fake_gather(tensor, group, counts):
+        gather_calls.append((tensor.shape[0], tuple(group), list(counts)))
+        assert list(counts) == [t.shape[0] for t in per_rank_narrowed]
+        return torch.cat(per_rank_narrowed, dim=0)
+
+    monkeypatch.setattr(glm_moe_dsa_nextn, "token_all_gather_rows", fake_gather)
+
+    for rank, plan in enumerate(plans):
+        mapping = _qcp_mapping(rank=rank, world_size=4, qcp=True, head_tp=False)
+        draft = GlmMoeDsaForCausalLMNextN.__new__(GlmMoeDsaForCausalLMNextN)
+        nn.Module.__init__(draft)
+        draft.mapping = mapping
+        draft.lm_head = object()
+        seen_logits: list[tuple[torch.Tensor, object]] = []
+        draft.model = lambda ids, pos, ctx, captured_hidden_states=None: (
+            per_rank_narrowed[rank],
+            None,
+        )
+        draft.logits_processor = lambda ids, h, lm, meta: (
+            seen_logits.append((h, meta)),
+            "ok",
+        )[1]
+
+        ctx = ForwardContext(
+            attn_backend=SimpleNamespace(),
+            token_to_kv_pool=SimpleNamespace(),
+            bs=2,
+            num_extends=2,
+            input_num_tokens=7,
+            forward_mode=ForwardMode.EXTEND,
+            output_layout=None,
+            gather_ids=torch.tensor([2, 6], dtype=torch.long),
+            draft_narrowing=object(),
+            query_shard=plan,
+            logits_rows_selected=False,
+        )
+        out = draft.forward(
+            ctx,
+            torch.zeros(plan.local_rows, dtype=torch.long),
+            torch.zeros(plan.local_rows, dtype=torch.long),
+            captured_hidden_states=torch.zeros(
+                (plan.local_rows, 8), dtype=torch.bfloat16
+            ),
+        )
+        assert out == "ok"
+        assert ctx.logits_rows_selected is False  # ctx itself is not mutated
+        assert len(seen_logits) == 1
+        h_in, meta = seen_logits[0]
+        assert meta.logits_rows_selected is True
+        torch.testing.assert_close(h_in, expected_request_order)
+
+    assert len(gather_calls) == 4
+    assert all(group == (0, 1, 2, 3) for _, group, _ in gather_calls)
+
+    # Without draft_narrowing (or without query_shard), bypass gather and leave logits_rows_selected False.
+    monkeypatch.setattr(
+        glm_moe_dsa_nextn,
+        "token_all_gather_rows",
+        lambda *a, **kw: (_ for _ in ()).throw(
+            AssertionError(
+                "must not gather when draft_narrowing or query_shard is absent"
+            )
+        ),
+    )
+    for shard_arg, narrowing_arg in [(plans[0], None), (None, object())]:
+        draft = GlmMoeDsaForCausalLMNextN.__new__(GlmMoeDsaForCausalLMNextN)
+        nn.Module.__init__(draft)
+        draft.mapping = _qcp_mapping(rank=0, world_size=4, qcp=True, head_tp=False)
+        draft.lm_head = object()
+        seen = []
+        raw = torch.ones((2, 8), dtype=torch.bfloat16)
+        draft.model = lambda *a, **kw: (raw, None)
+        draft.logits_processor = lambda ids, h, lm, meta: (
+            seen.append((h, meta)),
+            "ok",
+        )[1]
+        ctx = ForwardContext(
+            attn_backend=SimpleNamespace(),
+            token_to_kv_pool=SimpleNamespace(),
+            bs=2,
+            num_extends=2,
+            input_num_tokens=7,
+            forward_mode=ForwardMode.EXTEND,
+            output_layout=None,
+            gather_ids=torch.tensor([2, 6], dtype=torch.long),
+            draft_narrowing=narrowing_arg,
+            query_shard=shard_arg,
+            logits_rows_selected=False,
+        )
+        assert (
+            draft.forward(
+                ctx, torch.zeros(2, dtype=torch.long), torch.zeros(2, dtype=torch.long)
+            )
+            == "ok"
+        )
+        assert seen[0][0] is raw
+        assert seen[0][1].logits_rows_selected is False
+
+
+def test_unsharded_prefill_invariance_when_query_shard_is_none(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Without query_shard, empty batch returns early and sparse prefill maps global slots."""
+    mapping = _qcp_mapping(rank=0, world_size=1, qcp=False, head_tp=False)
+    attn = _make_attention(mapping=mapping, layer_id=0)
+
+    # Empty batch returns early without entering forward_dsa_core.
+    attn.forward_dsa_core = lambda *_a, **_kw: (_ for _ in ()).throw(
+        AssertionError("empty unsharded batch must return early")
+    )
+    empty = torch.empty((0, 32), dtype=torch.bfloat16)
+    ctx_empty = SimpleNamespace(query_shard=None)
+    assert (
+        attn.forward(
+            torch.empty(0, dtype=torch.long), empty, ctx_empty, SimpleNamespace()
+        )
+        is empty
+    )
+
+    # forward_dsa_sparse_prefill still invokes workspace_topk_to_global_slots.
+    mapped_sentinel = torch.tensor([[100, 101]], dtype=torch.int32)
+    map_calls = []
+
+    def fake_map(**kw):
+        map_calls.append(kw)
+        return mapped_sentinel
+
+    monkeypatch.setattr(glm5, "workspace_topk_to_global_slots", fake_map)
+    seen_slots = []
+    attn.forward_absorb_qkv_proj = lambda q, *a, **kw: q
+    attn.sparse_prefill_attn_v_proj = lambda Q, ctx_, out, *, topk_slots, **kw: (
+        seen_slots.append(topk_slots),
+        out,
+    )[1]
+    prefill_topk = GlmDsaPrefillTopK(
+        workspace_indices=torch.tensor([[0, 1]], dtype=torch.int32),
+        topk_lens=torch.tensor([2], dtype=torch.int32),
+        page_table=torch.empty((0, 0), dtype=torch.int32),
+        seq_lens=torch.tensor([2], dtype=torch.int32),
+        kv_seq_lens=torch.tensor([2], dtype=torch.int32),
+        max_seq_len=2,
+        kv_workspace_slots=torch.tensor([100, 101], dtype=torch.int64),
+    )
+    attn.forward_dsa_sparse_prefill(
+        torch.tensor([0], dtype=torch.long),
+        torch.zeros((1, 4 * 16), dtype=torch.bfloat16),
+        torch.zeros((1, 16), dtype=torch.bfloat16),
+        SimpleNamespace(query_shard=None),
+        torch.tensor([100], dtype=torch.int64),
+        torch.zeros((1, 4 * 16), dtype=torch.bfloat16),
+        prefill_topk=prefill_topk,
+    )
+    assert len(map_calls) == 1
+    assert seen_slots == [mapped_sentinel]
+
+
+def test_dsa_backend_identity_workspace_slots_cache_and_reuse(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """DSABackend caches identity workspace slots lazily and QCP prefill reuses them."""
+    from tokenspeed.runtime.layers.attention.backends.paged.dsa import (
+        DSABackend,
+        DSAQueryShardMetadata,
+        QueryShardHistoryGroup,
+    )
+
+    backend = DSABackend.__new__(DSABackend)
+    backend._identity_workspace_slots_cell = [None]
+    backend._workspace_memory_saver = None
+
+    s1 = backend.identity_workspace_slots(64, "cpu")
+    assert s1.dtype == torch.int64
+    assert torch.equal(s1, torch.arange(64, dtype=torch.int64))
+    base_ptr = s1.data_ptr()
+
+    # Smaller / equal request reuses the exact same backing storage (zero reallocation).
+    s2 = backend.identity_workspace_slots(32, "cpu")
+    assert s2.data_ptr() == base_ptr
+    assert torch.equal(s2, torch.arange(32, dtype=torch.int64))
+
+    # Larger request grows on demand.
+    s3 = backend.identity_workspace_slots(128, "cpu")
+    assert s3.numel() == 128
+    assert torch.equal(s3, torch.arange(128, dtype=torch.int64))
+    grown_ptr = s3.data_ptr()
+    assert backend.identity_workspace_slots(96, "cpu").data_ptr() == grown_ptr
+
+    # Verify _compute_prefill_topk_indices_query_shard passes the cached slice to dsa_prefill_topk.
+    attn = GlmMoeDsaAttention.__new__(GlmMoeDsaAttention)
+    nn.Module.__init__(attn)
+    attn.attn_mqa = SimpleNamespace(layer_id=0)
+    attn.index_topk = 2
+    attn.index_query_fp8 = False
+    attn.index_query_mxfp4 = False
+    attn.indexer_logits_dtype = torch.float32
+    attn.indexer = SimpleNamespace(weights_softmax_scale=1.0)
+
+    group = QueryShardHistoryGroup(
+        requests=slice(0, 1),
+        row_base=0,
+        rows=8,
+        local_query=slice(0, 2),
+        gather=SimpleNamespace(),
+    )
+    meta = DSAQueryShardMetadata(plan=SimpleNamespace(), groups=(group,))
+    backend.query_shard_metadata = meta
+    backend.gather_history_index_k = lambda _lid, _pool, _g: (
+        torch.zeros((8, 4), dtype=torch.bfloat16),
+        None,
+    )
+    pool = SimpleNamespace(index_k_page_size=64, index_k_format="bf16")
+    ctx = SimpleNamespace(attn_backend=backend, token_to_kv_pool=pool)
+    indexer_output = SimpleNamespace(
+        query=torch.zeros((2, 2, 4), dtype=torch.bfloat16),
+        weights=torch.zeros((2, 2), dtype=torch.float32),
+        query_proj=None,
+    )
+
+    seen_slots: list[torch.Tensor] = []
+
+    def fake_prefill_topk(_q, _w, slots, *_a, out, lens_out, **_kw):
+        seen_slots.append(slots)
+        out.zero_()
+        lens_out.fill_(2)
+        return out, lens_out
+
+    monkeypatch.setattr(glm5, "dsa_prefill_topk", fake_prefill_topk)
+    monkeypatch.setitem(global_server_args_dict, "numerics", "auto")
+    monkeypatch.setitem(global_server_args_dict, "dsa_slot_order", "none")
+
+    call_kw = dict(
+        indexer_output=indexer_output,
+        ctx=ctx,
+        seq_lens=torch.tensor([8], dtype=torch.int32),
+        row_starts=torch.tensor([0, 0], dtype=torch.int32),
+        row_ends=torch.tensor([4, 8], dtype=torch.int32),
+        candidate_lens_cpu=torch.tensor([4, 8], dtype=torch.int32),
+        kv_seq_lens=torch.tensor([8], dtype=torch.int32),
+        max_seq_len=8,
+        num_prefill_tokens=2,
+        topk=2,
+        row_requests=torch.tensor([0, 0], dtype=torch.int32),
+    )
+    attn._compute_prefill_topk_indices_query_shard(**call_kw)
+    attn._compute_prefill_topk_indices_query_shard(**call_kw)
+    assert len(seen_slots) == 2
+    assert seen_slots[0].data_ptr() == grown_ptr
+    assert seen_slots[1].data_ptr() == grown_ptr
+    assert torch.equal(seen_slots[0], torch.arange(8, dtype=torch.int64))
+
+    # Production path: CacheGroupRouter forwards identity_workspace_slots
+    # straight to the underlying DSABackend without falling back to torch.arange.
+    from tokenspeed.runtime.layers.attention.backends.paged.router import (
+        CacheGroupRouter,
+    )
+
+    router = CacheGroupRouter.__new__(CacheGroupRouter)
+    router.leaves = {0: backend}
+    seen_slots.clear()
+    attn._compute_prefill_topk_indices_query_shard(
+        **{
+            **call_kw,
+            "ctx": SimpleNamespace(attn_backend=router, token_to_kv_pool=pool),
+        }
+    )
+    assert len(seen_slots) == 1
+    assert seen_slots[0].data_ptr() == grown_ptr
+
+    # Indexless "cuda" normalizes to cuda:<current_device> instead of perpetual cache miss.
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+
+    class _FakeCudaBuf:
+        device = torch.device("cuda", 0)
+
+        def numel(self) -> int:
+            return 64
+
+        def __getitem__(self, key):
+            return ("sliced", key)
+
+    fake_buf = _FakeCudaBuf()
+    backend._identity_workspace_slots = fake_buf
+    assert backend.identity_workspace_slots(16, "cuda") == ("sliced", slice(None, 16))
+    assert backend._identity_workspace_slots is fake_buf
+
+
+def test_dsa_backend_identity_workspace_slots_shared_with_draft_and_cleared_on_rebind() -> (
+    None
+):
+    """Target/draft share identity_workspace_slots, allocate inside workspace region, and clear on rebind."""
+    import gc
+    from contextlib import contextmanager
+
+    from tokenspeed.runtime.layers.attention.backends.paged import dsa as dsa_mod
+    from tokenspeed.runtime.layers.attention.backends.paged.dsa import DSABackend
+
+    recorded_regions: list[str] = []
+
+    class _RecordingMemorySaver:
+        @contextmanager
+        def named_region(self, name: str):
+            recorded_regions.append(name)
+            yield
+
+    saver = _RecordingMemorySaver()
+
+    def _make_stub_leaf() -> DSABackend:
+        leaf = DSABackend.__new__(DSABackend)
+        leaf.device = torch.device("cpu")
+        leaf.kernel_page_size = 64
+        leaf.index_head_dim = 128
+        leaf.index_k_format = "bf16"
+        leaf.kv_row_elements = 16
+        leaf.data_type = torch.bfloat16
+        leaf._history_prefill = False
+        leaf._history_workspace = None
+        leaf._identity_workspace_slots_cell = [None]
+        leaf._workspace_memory_saver = saver
+        leaf.kpool_runtime = None
+        leaf.cache_pool = None
+        return leaf
+
+    target = _make_stub_leaf()
+    draft = _make_stub_leaf()
+    target.preallocate_history_gather_workspace(max_model_len=128)
+    workspace = target.history_gather_workspace()
+    assert workspace is not None
+    ws_key = id(workspace)
+    draft.adopt_history_gather_workspace(workspace)
+
+    # Target and draft share the exact same backing storage and grow it together
+    # inside the memory saver's persistent workspace region.
+    t_slots = target.identity_workspace_slots(64, "cpu")
+    d_slots = draft.identity_workspace_slots(32, "cpu")
+    assert d_slots.data_ptr() == t_slots.data_ptr()
+    assert torch.equal(d_slots, torch.arange(32, dtype=torch.int64))
+    assert recorded_regions == ["workspace"]
+
+    d_grown = draft.identity_workspace_slots(128, "cpu")
+    t_after_grow = target.identity_workspace_slots(96, "cpu")
+    assert t_after_grow.data_ptr() == d_grown.data_ptr()
+    assert torch.equal(t_after_grow, torch.arange(96, dtype=torch.int64))
+    assert recorded_regions == ["workspace", "workspace"]
+
+    # Rebinding the cache pool clears the cached slot buffer for both leaves,
+    # and the next call lazily re-allocates it cleanly.
+    target._publish_cache_pool(SimpleNamespace())
+    assert target._identity_workspace_slots is None
+    assert draft._identity_workspace_slots is None
+    assert target._workspace_memory_saver is None
+
+    target._workspace_memory_saver = saver
+    reallocated = target.identity_workspace_slots(48, "cpu")
+    assert torch.equal(reallocated, torch.arange(48, dtype=torch.int64))
+    assert (
+        draft.identity_workspace_slots(16, "cpu").data_ptr() == reallocated.data_ptr()
+    )
+    assert recorded_regions == ["workspace", "workspace", "workspace"]
+
+    # Finalizer removes the weak workspace map entry once the workspace is collected.
+    del workspace, target, draft, t_slots, d_slots, d_grown, t_after_grow, reallocated
+    gc.collect()
+    assert ws_key not in dsa_mod._WORKSPACE_IDENTITY_SLOTS

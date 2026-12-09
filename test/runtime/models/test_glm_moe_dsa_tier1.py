@@ -241,6 +241,7 @@ def test_forward_opens_decode_topk_fork_scope_with_exact_enable_condition(
         num_extends=num_extends,
         bs=bs,
         draft_narrowing=None,
+        query_shard=None,
         attn_backend=SimpleNamespace(sparse_topk=share),
     )
     comm = SimpleNamespace(pre_attn_comm=lambda x, _ctx: x)

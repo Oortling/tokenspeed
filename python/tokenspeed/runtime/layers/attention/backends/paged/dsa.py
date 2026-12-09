@@ -23,6 +23,7 @@ from __future__ import annotations
 import dataclasses
 import logging
 import os
+import weakref
 from typing import TYPE_CHECKING
 
 import torch
@@ -105,6 +106,7 @@ from tokenspeed.runtime.layers.attention.kernel_page_sizes import (
     DSA_SPARSE_PAGE_SIZE,
 )
 from tokenspeed.runtime.layers.attention.kpool import KPoolRuntime
+from tokenspeed.runtime.layers.attention.kv_cache.base import CachePool
 from tokenspeed.runtime.layers.attention.kv_cache.dsa import split_index_k_rows
 from tokenspeed.runtime.layers.attention.page_table import (
     build_prefill_kv_workspace_slots,
@@ -115,9 +117,9 @@ from tokenspeed.runtime.layers.attention.prefill_head_exchange import (
     return_head_rows,
 )
 from tokenspeed.runtime.utils.env import global_server_args_dict
-
-if TYPE_CHECKING:
-    from tokenspeed.runtime.layers.attention.kv_cache.base import CachePool
+from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
+    TorchMemorySaverAdapter,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -319,6 +321,31 @@ def _make_dense_leaf(
     raise RuntimeError(f"DSA backend does not support platform {platform.vendor!r}.")
 
 
+# Weakly keyed by id(HistoryGatherWorkspace) so a draft DSABackend adopting
+# the target's workspace shares the same lazy int64 identity-slot buffer
+# without expanding HistoryGatherWorkspace's accounted bytes or retaining it.
+_WORKSPACE_IDENTITY_SLOTS: dict[int, list[torch.Tensor | None]] = {}
+
+
+def _release_workspace_identity_slots(
+    key: int, expected: list[torch.Tensor | None]
+) -> None:
+    if _WORKSPACE_IDENTITY_SLOTS.get(key) is expected:
+        _WORKSPACE_IDENTITY_SLOTS.pop(key, None)
+
+
+def _shared_identity_slots_cell(
+    workspace: HistoryGatherWorkspace,
+) -> list[torch.Tensor | None]:
+    key = id(workspace)
+    cell = _WORKSPACE_IDENTITY_SLOTS.get(key)
+    if cell is None:
+        cell = [None]
+        _WORKSPACE_IDENTITY_SLOTS[key] = cell
+        weakref.finalize(workspace, _release_workspace_identity_slots, key, cell)
+    return cell
+
+
 class DSABackend(PagedAttentionBackend):
     """DSA leaf for sparse MLA attention.
 
@@ -380,6 +407,8 @@ class DSABackend(PagedAttentionBackend):
         # Allocated by the target leaf (preallocate_history_gather_workspace),
         # shared with the draft leaf (adopt_history_gather_workspace).
         self._history_workspace: HistoryGatherWorkspace | None = None
+        self._identity_workspace_slots_cell: list[torch.Tensor | None] = [None]
+        self._workspace_memory_saver: TorchMemorySaverAdapter | None = None
         self.index_topk = spec.index_topk
         self.kv_lora_rank = spec.kv_lora_rank
         self.qk_nope_head_dim = spec.qk_nope_head_dim
@@ -991,10 +1020,54 @@ class DSABackend(PagedAttentionBackend):
         self._history_workspace = HistoryGatherWorkspace(
             rows=rows, kv=kv, index_k=index_k, index_k_format=self.index_k_format
         )
+        self._identity_workspace_slots_cell = _shared_identity_slots_cell(
+            self._history_workspace
+        )
         return self._history_workspace.nbytes
 
     def history_gather_workspace(self) -> HistoryGatherWorkspace | None:
         return self._history_workspace
+
+    @property
+    def _identity_workspace_slots(self) -> torch.Tensor | None:
+        return self._identity_workspace_slots_cell[0]
+
+    @_identity_workspace_slots.setter
+    def _identity_workspace_slots(self, value: torch.Tensor | None) -> None:
+        self._identity_workspace_slots_cell[0] = value
+
+    def identity_workspace_slots(
+        self, rows: int, device: torch.device | str
+    ) -> torch.Tensor:
+        """Return a cached ``int64`` ``[0, ..., rows - 1]`` tensor on ``device``.
+
+        Allocated lazily on QCP prefill inside the memory saver's persistent
+        ``workspace`` region and grown on demand so layers reuse a
+        zero-allocation prefix slice without pinning ordinary CUDA allocator
+        segments across memory release. Shared across target and draft leaves
+        adopting the same history workspace and cleared on cache-pool rebind.
+        """
+        target_device = torch.device(device)
+        if target_device.type == "cuda" and target_device.index is None:
+            target_device = torch.device("cuda", torch.cuda.current_device())
+        buf = self._identity_workspace_slots
+        if buf is None or buf.device != target_device or buf.numel() < rows:
+            # Release the old buffer before allocating a larger one so the
+            # allocator can reclaim it, and tag the allocation in the memory
+            # saver's persistent workspace region so release leaves zero bytes
+            # in ordinary CUDA allocator segments.
+            self._identity_workspace_slots = None
+            saver = self._workspace_memory_saver
+            if saver is None:
+                saver = TorchMemorySaverAdapter.create(
+                    enable=target_device.type in ("cuda", "npu")
+                    and global_server_args_dict["enable_memory_saver"],
+                    device=target_device.type,
+                )
+            with saver.named_region("workspace"):
+                buf = torch.arange(rows, device=target_device, dtype=torch.int64)
+            self._identity_workspace_slots = buf
+        return buf[:rows]
 
     def adopt_history_gather_workspace(self, workspace: HistoryGatherWorkspace) -> None:
         """Gather into another leaf's workspace (the draft into the target's).
@@ -1020,6 +1093,7 @@ class DSABackend(PagedAttentionBackend):
                 f"index-K rows in pages of {self.kernel_page_size}"
             )
         self._history_workspace = workspace
+        self._identity_workspace_slots_cell = _shared_identity_slots_cell(workspace)
 
     def cache_placement(self, layer) -> CachePlacement | None:
         if len(self.kvp_group) == 1:
@@ -1253,6 +1327,12 @@ class DSABackend(PagedAttentionBackend):
         self.query_shard_metadata = None
         self.kvp_block_granularity = None
         self.kvp_virtual_block_count = None
+        self._identity_workspace_slots = None
+        self._workspace_memory_saver = (
+            cache_pool.arena.memory_saver_adapter
+            if isinstance(cache_pool, CachePool)
+            else None
+        )
         if self.kpool_runtime is not None:
             self.kpool_runtime.reset_forward(None)
 

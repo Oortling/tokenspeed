@@ -652,6 +652,13 @@ class AttentionBackend(CachePoolBinding, ABC):
             "gather workspace with"
         )
 
+    def identity_workspace_slots(
+        self, rows: int, device: torch.device | str
+    ) -> torch.Tensor:
+        """Return an ``int64`` ``[0, ..., rows - 1]`` tensor on ``device`` for
+        indexing a contiguous history gather workspace."""
+        return torch.arange(rows, device=device, dtype=torch.int64)
+
     @property
     def prefill_metadata_is_capture_ready(self) -> bool:
         """Whether the current execution metadata supports a captured forward."""

@@ -55,7 +55,10 @@ from transformers import PretrainedConfig
 from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
 from tokenspeed.runtime.distributed import Mapping
 from tokenspeed.runtime.distributed.comm_manager import CommManager
-from tokenspeed.runtime.distributed.comm_ops import all_gather_single
+from tokenspeed.runtime.distributed.comm_ops import (
+    all_gather_single,
+    token_all_gather_rows,
+)
 from tokenspeed.runtime.execution.breakable_cuda_graph import (
     break_point,
     current_valid_rows,
@@ -94,6 +97,7 @@ from tokenspeed.runtime.layers.utils import get_layer_id
 from tokenspeed.runtime.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from tokenspeed.runtime.model_loader.weight_utils import default_weight_loader
 from tokenspeed.runtime.models.base.decoder_layer import capture_layer_input
+from tokenspeed.runtime.models.base.transformer_model import notify_target_capture
 from tokenspeed.runtime.models.deepseek_v3 import (
     DeepseekV3AttentionMLA,
     DeepseekV3DecoderLayer,
@@ -127,7 +131,9 @@ def _int32_to_device(
     starts = [0]
     for tensor in tensors:
         starts.append(starts[-1] + -(-tensor.numel() // align) * align)
-    staging = torch.empty(starts[-1], dtype=torch.int32, pin_memory=True)
+    staging = torch.empty(
+        starts[-1], dtype=torch.int32, pin_memory=device.type != "cpu"
+    )
     for tensor, start in zip(tensors, starts):
         staging[start : start + tensor.numel()] = tensor
     on_device = staging.to(device, non_blocking=True)
@@ -151,6 +157,12 @@ def _select_every_candidate(
         offsets < lens.unsqueeze(1), offsets + row_starts.unsqueeze(1), -1
     )
     return selected, lens
+
+
+def _active_query_shard(ctx: ForwardContext):
+    """Return ``ctx.query_shard`` when query context parallelism is active (> 1 rank)."""
+    shard = ctx.query_shard
+    return shard if shard is not None and shard.size > 1 else None
 
 
 def _prefill_query_requests(
@@ -347,6 +359,12 @@ class GlmDsaIndexer(nn.Module):
         q_lora: torch.Tensor,
         positions: torch.Tensor,
     ) -> GlmDsaIndexerOutput:
+        if hidden_states.shape[0] == 0:
+            return GlmDsaIndexerOutput(
+                query=q_lora.new_empty(0, self.index_n_heads, self.index_head_dim),
+                key=hidden_states.new_empty(0, self.index_head_dim),
+                weights=hidden_states.new_empty(0, self.index_n_heads),
+            )
         index_q = self.wq_b(q_lora)[0]
         index_q = index_q.view(-1, self.index_n_heads, self.index_head_dim)
         if self._wk_weights_proj_loaded:
@@ -965,6 +983,7 @@ class GlmDsaSparseAttentionMixin:
         ctx: ForwardContext,
         num_prefill_tokens: int,
     ) -> GlmDsaPrefillTopK | None:
+        shard = _active_query_shard(ctx)
         cached = ctx.attn_backend.sparse_topk.prefill
         if (
             isinstance(cached, GlmDsaPrefillTopK)
@@ -973,6 +992,23 @@ class GlmDsaSparseAttentionMixin:
             and cached.candidate_lens_cpu is not None
             and cached.row_starts.numel() == num_prefill_tokens
         ):
+            if shard is not None:
+                # Global max_seq_len agrees on every rank, so all skip gathers together.
+                if cached.max_seq_len <= self.index_topk:
+                    return cached
+                return self._compute_prefill_topk_indices_query_shard(
+                    indexer_output=indexer_output,
+                    ctx=ctx,
+                    seq_lens=cached.seq_lens,
+                    row_starts=cached.row_starts,
+                    row_ends=cached.row_ends,
+                    candidate_lens_cpu=cached.candidate_lens_cpu,
+                    kv_seq_lens=cached.kv_seq_lens,
+                    max_seq_len=cached.max_seq_len,
+                    num_prefill_tokens=num_prefill_tokens,
+                    topk=self.index_topk,
+                    row_requests=cached.row_requests,
+                )
             # Every candidate is the selection whatever the layer: the last layer's stands.
             if ctx.attn_backend.cache_placement(self.attn_mqa) is None and (
                 num_prefill_tokens == 0
@@ -1011,12 +1047,18 @@ class GlmDsaSparseAttentionMixin:
         if extend_lens_cpu.numel() == 0:
             return None
         metadata_tokens = int(extend_lens_cpu.sum().item())
-        if metadata_tokens != num_prefill_tokens:
+        expected_tokens = shard.total_rows if shard is not None else num_prefill_tokens
+        if metadata_tokens != expected_tokens:
             raise RuntimeError(
                 "GLM DSA prefill token count mismatch: "
-                f"metadata={metadata_tokens}, tokens={num_prefill_tokens}"
+                f"metadata={metadata_tokens}, tokens={expected_tokens}"
             )
-        if chunk_meta.page_table is None:
+        if shard is not None and num_prefill_tokens != shard.local_rows:
+            raise RuntimeError(
+                "GLM DSA query-shard prefill token count mismatch: "
+                f"local_rows={shard.local_rows}, tokens={num_prefill_tokens}"
+            )
+        if shard is None and chunk_meta.page_table is None:
             raise RuntimeError(
                 "GLM DSA sparse prefill requires the chunked-prefill block tables"
             )
@@ -1028,11 +1070,11 @@ class GlmDsaSparseAttentionMixin:
         token_req_cpu = torch.repeat_interleave(
             req_ids_cpu,
             extend_lens_cpu,
-            output_size=num_prefill_tokens,
+            output_size=expected_tokens,
         )
         extend_cu_cpu = torch.zeros(extend_lens_cpu.numel() + 1, dtype=torch.int64)
         torch.cumsum(extend_lens_cpu, dim=0, out=extend_cu_cpu[1:])
-        token_offsets_cpu = torch.arange(num_prefill_tokens, dtype=torch.int64)
+        token_offsets_cpu = torch.arange(expected_tokens, dtype=torch.int64)
         token_offsets_cpu -= extend_cu_cpu.index_select(0, token_req_cpu)
         candidate_lens_cpu = (
             prefix_lens_cpu.index_select(0, token_req_cpu) + token_offsets_cpu + 1
@@ -1041,6 +1083,12 @@ class GlmDsaSparseAttentionMixin:
         torch.cumsum(seq_lens_cpu, dim=0, out=seq_cu_cpu[1:])
         row_starts_cpu = seq_cu_cpu.index_select(0, token_req_cpu)
         row_ends_cpu = row_starts_cpu + candidate_lens_cpu
+        if shard is not None:
+            local_ids = shard.local_row_ids_cpu
+            candidate_lens_cpu = candidate_lens_cpu.index_select(0, local_ids)
+            row_starts_cpu = row_starts_cpu.index_select(0, local_ids)
+            row_ends_cpu = row_ends_cpu.index_select(0, local_ids)
+            token_req_cpu = token_req_cpu.index_select(0, local_ids)
         seq_lens, row_starts, row_ends, kv_seq_lens, row_requests = _int32_to_device(
             (
                 seq_lens_cpu,
@@ -1051,6 +1099,20 @@ class GlmDsaSparseAttentionMixin:
             ),
             device,
         )
+        if shard is not None:
+            return self._compute_prefill_topk_indices_query_shard(
+                indexer_output=indexer_output,
+                ctx=ctx,
+                seq_lens=seq_lens,
+                row_starts=row_starts,
+                row_ends=row_ends,
+                candidate_lens_cpu=candidate_lens_cpu,
+                kv_seq_lens=kv_seq_lens,
+                max_seq_len=max_seq_len,
+                num_prefill_tokens=num_prefill_tokens,
+                topk=self.index_topk,
+                row_requests=row_requests,
+            )
         page_size = ctx.token_to_kv_pool.index_k_page_size
         max_pages = (max_seq_len + page_size - 1) // page_size
         page_table = chunk_meta.page_table[:, :max_pages].to(
@@ -1080,6 +1142,141 @@ class GlmDsaSparseAttentionMixin:
             num_prefill_tokens=num_prefill_tokens,
             topk=self.index_topk,
             dcp_index=None,
+            row_requests=row_requests,
+        )
+
+    def _compute_prefill_topk_indices_query_shard(
+        self,
+        *,
+        indexer_output: GlmDsaIndexerOutput,
+        ctx: ForwardContext,
+        seq_lens: torch.Tensor,
+        row_starts: torch.Tensor,
+        row_ends: torch.Tensor,
+        candidate_lens_cpu: torch.Tensor,
+        kv_seq_lens: torch.Tensor,
+        max_seq_len: int,
+        num_prefill_tokens: int,
+        topk: int,
+        row_requests: torch.Tensor | None,
+    ) -> GlmDsaPrefillTopK:
+        """Query-sharded prefill top-k over gathered history index-K groups.
+
+        Every rank joins ``gather_history_index_k`` for each request group in
+        ``ctx.attn_backend.require_query_shard_metadata().groups`` (including
+        ranks with empty ``group.local_query``) and emits global
+        history-workspace row indices consumed directly by
+        ``DSABackend._forward_sharded_sparse_prefill``.
+        """
+        q = indexer_output.query[:num_prefill_tokens].contiguous()
+        weights = indexer_output.weights[:num_prefill_tokens]
+        device = q.device
+        meta = ctx.attn_backend.require_query_shard_metadata()
+        empty_table = torch.empty((0, 0), dtype=torch.int32, device=device)
+        empty_slots = torch.empty(0, dtype=torch.int64, device=device)
+
+        # Global max_seq_len is identical across QCP ranks: skip all gathers together.
+        if max_seq_len <= topk:
+            workspace_indices, topk_lens = _select_every_candidate(
+                row_starts, row_ends, topk
+            )
+            return GlmDsaPrefillTopK(
+                workspace_indices=workspace_indices,
+                topk_lens=topk_lens,
+                page_table=empty_table,
+                seq_lens=seq_lens,
+                kv_seq_lens=kv_seq_lens,
+                max_seq_len=max_seq_len,
+                kv_workspace_slots=empty_slots,
+                row_starts=row_starts,
+                row_ends=row_ends,
+                candidate_lens_cpu=candidate_lens_cpu,
+                row_requests=row_requests,
+            )
+
+        max_logits_mb = int(global_server_args_dict[_INDEXER_PREFILL_MAX_LOGITS_MB_ARG])
+        max_logits_bytes = max(1, max_logits_mb) * 1024 * 1024
+        pool = ctx.token_to_kv_pool
+        workspace_indices = torch.full(
+            (num_prefill_tokens, topk), -1, dtype=torch.int32, device=device
+        )
+        topk_lens = torch.zeros(num_prefill_tokens, dtype=torch.int32, device=device)
+
+        for group in meta.groups:
+            keys, scales = ctx.attn_backend.gather_history_index_k(
+                self.attn_mqa.layer_id, pool, group
+            )
+            rows = group.local_query
+            if rows.stop <= rows.start:
+                continue
+            group_cand_cpu = candidate_lens_cpu[rows]
+            if int(group_cand_cpu.max()) <= topk:
+                selected, selected_lens = _select_every_candidate(
+                    row_starts[rows], row_ends[rows], topk
+                )
+                workspace_indices[rows] = selected
+                topk_lens[rows] = selected_lens
+                continue
+            q_rows = (
+                q[rows]
+                if indexer_output.query_proj is None
+                else indexer_output.query_proj(q[rows])
+            )
+            query, q_scales = self._scorer_index_query(q_rows, keys)
+            index_k_kwargs = (
+                {"index_k_bf16": keys}
+                if scales is None
+                else {"index_k_fp8": keys, "index_k_scale": scales}
+            )
+            group_starts = (
+                (row_starts[rows] - group.row_base).to(torch.int32).contiguous()
+            )
+            group_ends = (row_ends[rows] - group.row_base).to(torch.int32).contiguous()
+            group_out = workspace_indices[rows]
+            group_lens = topk_lens[rows]
+            workspace_slots = ctx.attn_backend.identity_workspace_slots(
+                group.rows, device
+            )
+            selected, selected_lens = dsa_prefill_topk(
+                query,
+                weights[rows],
+                workspace_slots,
+                group_starts,
+                group_ends,
+                topk=topk,
+                softmax_scale=self.indexer.weights_softmax_scale,
+                batch_invariant=False,
+                page_size=pool.index_k_page_size,
+                q_scales=q_scales,
+                max_logits_bytes=max_logits_bytes,
+                candidate_lens_cpu=group_cand_cpu,
+                slot_order=global_server_args_dict["dsa_slot_order"],
+                out=group_out,
+                lens_out=group_lens,
+                index_k_format=pool.index_k_format,
+                logits_dtype=self.indexer_logits_dtype,
+                **index_k_kwargs,
+            )
+            if selected.data_ptr() != group_out.data_ptr():
+                group_out.copy_(selected)
+            if selected_lens.data_ptr() != group_lens.data_ptr():
+                group_lens.copy_(selected_lens)
+            if group.row_base:
+                group_out.copy_(
+                    torch.where(group_out >= 0, group_out + group.row_base, -1)
+                )
+
+        return GlmDsaPrefillTopK(
+            workspace_indices=workspace_indices,
+            topk_lens=topk_lens,
+            page_table=empty_table,
+            seq_lens=seq_lens,
+            kv_seq_lens=kv_seq_lens,
+            max_seq_len=max_seq_len,
+            kv_workspace_slots=empty_slots,
+            row_starts=row_starts,
+            row_ends=row_ends,
+            candidate_lens_cpu=candidate_lens_cpu,
             row_requests=row_requests,
         )
 
@@ -1647,12 +1844,16 @@ class GlmDsaSparseAttentionMixin:
         # indexer's full-round index_k write consumes the concatenation
         # (an eager break; under a padded replay the rows were narrowed above).
         backend = ctx.attn_backend
+        shard = _active_query_shard(ctx)
         # The forward's shared top-k: an indexer layer publishes, "shared"
         # layers (and the MTP head reusing the target's) consume.
         shared_topk = backend.sparse_topk
+        has_prefill = num_prefill_tokens > 0 or (
+            shard is not None and ctx.num_extends > 0
+        )
         prefill_locs = (
             backend.write_locations(self.attn_mqa, ForwardMode.EXTEND)
-            if num_prefill_tokens > 0
+            if has_prefill
             else None
         )
         decode_locs = (
@@ -1668,17 +1869,20 @@ class GlmDsaSparseAttentionMixin:
             out_cache_loc = decode_locs
         else:
             out_cache_loc = torch.empty(0, dtype=torch.int64, device=q_norm.device)
-        if valid_rows is not None and out_cache_loc.numel() != num_attn_tokens:
+        expected_write_tokens = (
+            shard.total_rows if shard is not None else num_attn_tokens
+        )
+        if valid_rows is not None and out_cache_loc.numel() != expected_write_tokens:
             # Host metadata only, checked before the first cache write.
             raise RuntimeError(
                 f"padded DSA replay: write span {out_cache_loc.numel()} "
-                f"!= live rows {num_attn_tokens}"
+                f"!= live rows {expected_write_tokens}"
             )
 
         should_compute_indexer = not self.skip_indexer_topk or (
             self.is_nextn
             and (
-                (num_prefill_tokens > 0 and shared_topk.prefill is None)
+                (has_prefill and shared_topk.prefill is None)
                 or (num_decode_tokens > 0 and shared_topk.decode is None)
             )
         )
@@ -1761,7 +1965,7 @@ class GlmDsaSparseAttentionMixin:
             # quantizes its own index queries.
             elif (
                 self.index_k_write_quantizes_query
-                and num_prefill_tokens == 0
+                and not has_prefill
                 and placement is None
             ):
                 index_slots, index_mask = resolve_write_slots(
@@ -1780,7 +1984,7 @@ class GlmDsaSparseAttentionMixin:
                 indexer_output = replace(indexer_output, quantized_query=quantized)
             elif (
                 self.index_query_mxfp4
-                and num_prefill_tokens == 0
+                and not has_prefill
                 and placement is None
                 and indexer_output.key_norm is not None
                 and ctx.token_to_kv_pool.index_k_format == "mxfp4"
@@ -1812,16 +2016,41 @@ class GlmDsaSparseAttentionMixin:
                 )
                 indexer_output = replace(indexer_output, packed_query=packed)
             else:
-                index_slots, index_mask = resolve_write_slots(
-                    out_cache_loc, placement, shared_topk
-                )
-                ctx.token_to_kv_pool.set_index_k_buffer(
-                    self.attn_mqa.layer_id,
-                    index_slots,
-                    indexer_output.key,
-                    write_mask=index_mask,
-                    key_norm=indexer_output.key_norm,
-                )
+                if shard is not None:
+                    if shard.total_rows > 0:
+                        local_key = indexer_output.key
+                        if (
+                            indexer_output.key_norm is not None
+                            and local_key.shape[0] > 0
+                        ):
+                            local_key = indexer_output.key_norm(local_key)
+                        gathered_keys = token_all_gather_rows(
+                            local_key.contiguous(),
+                            self.mapping.attn.qcp_group,
+                            list(shard.row_counts),
+                        )
+                        index_keys = shard.to_span_order(gathered_keys)
+                        index_slots, index_mask = resolve_write_slots(
+                            out_cache_loc, placement, shared_topk
+                        )
+                        ctx.token_to_kv_pool.set_index_k_buffer(
+                            self.attn_mqa.layer_id,
+                            index_slots,
+                            index_keys,
+                            write_mask=index_mask,
+                            key_norm=None,
+                        )
+                else:
+                    index_slots, index_mask = resolve_write_slots(
+                        out_cache_loc, placement, shared_topk
+                    )
+                    ctx.token_to_kv_pool.set_index_k_buffer(
+                        self.attn_mqa.layer_id,
+                        index_slots,
+                        indexer_output.key,
+                        write_mask=index_mask,
+                        key_norm=indexer_output.key_norm,
+                    )
             if ctx.num_extends > 0:
                 shared_topk.prefill = self._compute_prefill_topk_indices(
                     indexer_output,
@@ -1855,7 +2084,12 @@ class GlmDsaSparseAttentionMixin:
                 shared_topk.decode = decode_topk
 
         if q is None and decode_query is None:
-            q = self.q_b_proj(q_norm)[0] if projected_q is None else projected_q
+            if projected_q is not None:
+                q = projected_q
+            elif q_norm.shape[0] == 0:
+                q = q_norm.new_empty(0, self.num_local_heads * self.qk_head_dim)
+            else:
+                q = self.q_b_proj(q_norm)[0]
         attn_output = torch.empty(
             num_attn_tokens,
             self.num_local_heads * self.v_head_dim,
@@ -1955,6 +2189,20 @@ class GlmDsaSparseAttentionMixin:
             out_cache_loc,
             cache_num_tokens=cache_num_tokens,
         )
+        # Under a query shard, _forward_sharded_sparse_prefill consumes
+        # history-workspace row indices directly instead of global KV slots.
+        topk_slots = (
+            prefill_topk.workspace_indices
+            if _active_query_shard(ctx) is not None
+            else workspace_topk_to_global_slots(
+                workspace_indices=prefill_topk.workspace_indices,
+                kv_workspace_slots=prefill_topk.kv_workspace_slots,
+                page_table=prefill_topk.slot_page_table,
+                page_size=prefill_topk.slot_page_size,
+                row_starts=prefill_topk.row_starts,
+                row_requests=prefill_topk.row_requests,
+            )
+        )
         # The host's sparse core + value projection (``mla_project_value``
         # is this bmm on NVIDIA; the gluon kernel elsewhere).
         return self.sparse_prefill_attn_v_proj(
@@ -1962,14 +2210,7 @@ class GlmDsaSparseAttentionMixin:
             ctx,
             output,
             kv_seq_lens=prefill_topk.kv_seq_lens,
-            topk_slots=workspace_topk_to_global_slots(
-                workspace_indices=prefill_topk.workspace_indices,
-                kv_workspace_slots=prefill_topk.kv_workspace_slots,
-                page_table=prefill_topk.slot_page_table,
-                page_size=prefill_topk.slot_page_size,
-                row_starts=prefill_topk.row_starts,
-                row_requests=prefill_topk.row_requests,
-            ),
+            topk_slots=topk_slots,
             topk_lens=prefill_topk.topk_lens,
             max_seq_len=prefill_topk.max_seq_len,
         )
@@ -2228,18 +2469,23 @@ class GlmMoeDsaAttention(GlmDsaSparseAttentionMixin, DeepseekV3AttentionMLA):
         attention runs eager (reading the live ``ctx``) while the layer's
         norms + MoE stay graphed; direct call otherwise (see ``break_point``).
         """
-        # Empty (idle / DP-idle) batch: explicit skip, like the sibling MLP/MoE forwards.
-        if hidden_states.shape[0] == 0:
+        shard = _active_query_shard(ctx)
+        # Empty (idle / DP-idle) batch: explicit skip unless a query shard
+        # requires joining KV/index-K/history collectives.
+        if hidden_states.shape[0] == 0 and shard is None:
             return hidden_states
-        qkv = self.fused_qkv_a_proj_with_mqa(
-            hidden_states,
-            block_scale,
-            torch.bfloat16,
-        )
-        # Drop the FP8 block-scale padding columns of the fused QKV-A output, if any.
         _qkv_width = self.q_lora_rank + self.kv_lora_rank + self.qk_rope_head_dim
-        if qkv.shape[-1] != _qkv_width:
-            qkv = qkv[..., :_qkv_width]
+        if hidden_states.shape[0] == 0:
+            qkv = hidden_states.new_empty(0, _qkv_width, dtype=torch.bfloat16)
+        else:
+            qkv = self.fused_qkv_a_proj_with_mqa(
+                hidden_states,
+                block_scale,
+                torch.bfloat16,
+            )
+            # Drop the FP8 block-scale padding columns of the fused QKV-A output, if any.
+            if qkv.shape[-1] != _qkv_width:
+                qkv = qkv[..., :_qkv_width]
         qkv = comm_manager.pre_attn_comm(qkv, ctx)
 
         q_a, latent_cache = qkv.split(
@@ -2264,12 +2510,56 @@ class GlmMoeDsaAttention(GlmDsaSparseAttentionMixin, DeepseekV3AttentionMLA):
                 positions, hidden_states, q_norm, latent_cache, ctx, comm_manager
             )
         if ctx.draft_narrowing is not None:
-            attn_output = attn_output.index_select(0, ctx.gather_ids)
+            gather_ids = (
+                shard.local_sampled_index if shard is not None else ctx.gather_ids
+            )
+            attn_output = attn_output.index_select(0, gather_ids)
+        if attn_output.shape[0] == 0:
+            return attn_output.new_empty(0, self.hidden_size)
         output, _ = self.o_proj(attn_output)
         return output
 
 
 class GlmMoeDsaDecoderLayer(DeepseekV3DecoderLayer):
+    def __init__(
+        self,
+        config: PretrainedConfig,
+        layer_id: int,
+        mapping: Mapping,
+        quant_config: QuantizationConfig | None = None,
+        is_nextn: bool = False,
+        prefix: str = "",
+        alt_stream: torch.cuda.Stream | None = None,
+    ) -> None:
+        # Construct directly instead of BaseDecoderLayer.__init__, which
+        # hardcodes CommManager(..., query_sharded=False) and rejects QCP.
+        nn.Module.__init__(self)
+        self.config = config
+        self.quant_config = quant_config
+        self.layer_id = layer_id
+        self.total_layers = config.num_hidden_layers
+        self.mapping = mapping
+        self.is_nextn = is_nextn
+        self.alt_stream = alt_stream
+        self.hidden_size = config.hidden_size
+
+        self.input_layernorm = self.resolve_norm()
+        self.post_attention_layernorm = self.resolve_norm()
+
+        self.self_attn = self.resolve_attn(prefix)
+        self.mlp = self.resolve_mlp(prefix)
+
+        self.comm_manager = CommManager(
+            mapping=self.mapping,
+            layer_id=layer_id,
+            is_moe=self.is_moe_layer,
+            prev_is_moe=self.is_prev_moe_layer,
+            dense_batch_invariant=self.dense_batch_invariant,
+            input_layernorm=self.input_layernorm,
+            post_attn_layernorm=self.post_attention_layernorm,
+            query_sharded=self.mapping.attn.has_qcp,
+        )
+
     @property
     def attention_cls(self) -> type[nn.Module]:
         return GlmMoeDsaAttention
@@ -2286,7 +2576,9 @@ class GlmMoeDsaDecoderLayer(DeepseekV3DecoderLayer):
     ) -> torch.Tensor:
         if ctx.draft_narrowing is None:
             return residual
-        return residual.index_select(0, ctx.gather_ids)
+        shard = _active_query_shard(ctx)
+        gather_ids = shard.local_sampled_index if shard is not None else ctx.gather_ids
+        return residual.index_select(0, gather_ids)
 
     def forward_idle_attn(
         self,
@@ -2333,6 +2625,42 @@ class GlmMoeDsaModel(DeepseekV3Model):
         self.layers_to_capture: set = set()
         # DFLASH: each capture layer's positional tap index.
         self._dflash_capture_idx_map: dict[int, int] = {}
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        ctx: ForwardContext,
+        input_embeds: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, list[torch.Tensor] | None]:
+        if input_embeds is not None:
+            hidden_states = input_embeds
+        else:
+            hidden_states = self.embed_tokens(input_ids, query_shard=ctx.query_shard)
+        residual = None
+        aux_hidden_states = [] if self.layers_to_capture else None
+        for i in range(len(self.layers)):
+            layer = self.layers[i]
+            capture = i in self.layers_to_capture
+            hidden_states, residual = layer(
+                positions,
+                hidden_states,
+                ctx,
+                residual,
+                aux_hidden_states=aux_hidden_states if capture else None,
+            )
+            if capture and ctx.target_capture_sink is not None:
+                notify_target_capture(
+                    ctx.target_capture_sink,
+                    self._dflash_capture_idx_map,
+                    i,
+                    aux_hidden_states,
+                )
+        if not ctx.forward_mode.is_idle():
+            hidden_states, _ = layer.comm_manager.final_norm(
+                hidden_states, residual, ctx, self.norm
+            )
+        return hidden_states, aux_hidden_states
 
 
 def pad_fused_qkv_a_proj_weight_for_fp8_blockscale(attn) -> None:

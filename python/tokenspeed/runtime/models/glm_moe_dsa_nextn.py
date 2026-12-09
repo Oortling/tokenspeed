@@ -23,11 +23,13 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Iterator
+from dataclasses import replace
 
 import torch
 from torch import nn
 from transformers import PretrainedConfig
 
+from tokenspeed.runtime.distributed.comm_ops import token_all_gather_rows
 from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.execution.context import (
     ForwardContext,
@@ -70,7 +72,7 @@ class GlmMoeDsaModelNextN(DeepseekModelNextN):
         ctx: ForwardContext,
         captured_hidden_states: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, None]:
-        hidden_states = self.embed_tokens(input_ids)
+        hidden_states = self.embed_tokens(input_ids, query_shard=ctx.query_shard)
         hidden_states = torch.where(positions.unsqueeze(-1) == 0, 0, hidden_states)
         if captured_hidden_states is None:
             if not ctx.forward_mode.is_idle():
@@ -180,7 +182,32 @@ class GlmMoeDsaForCausalLMNextN(DeepseekNextNWeights, GlmMoeDsaForCausalLM):
                 ctx,
                 captured_hidden_states=captured_hidden_states,
             )
+        shard = (
+            ctx.query_shard
+            if ctx.query_shard is not None and ctx.query_shard.size > 1
+            else None
+        )
         logits_metadata = LogitsMetadata.from_forward_context(ctx)
+        if shard is not None and ctx.draft_narrowing is not None:
+            # The decoder already narrowed this rank's shard to its local
+            # sampled rows; gather them across the QCP group in request order
+            # so LogitsProcessor does not try to re-index a full local shard.
+            if hidden_states.shape[0] != shard.local_sampled_rows:
+                raise ValueError(
+                    f"query shard rank {shard.rank} narrowed NextN output holds "
+                    f"{hidden_states.shape[0]} rows, expected "
+                    f"{shard.local_sampled_rows}"
+                )
+            if shard.sampled_rows_total > 0:
+                gathered = token_all_gather_rows(
+                    hidden_states.contiguous(),
+                    self.mapping.attn.qcp_group,
+                    list(shard.sampled_rows_per_rank),
+                )
+                hidden_states = gathered.index_select(0, shard.sampled_to_request)
+            else:
+                hidden_states = hidden_states[:0]
+            logits_metadata = replace(logits_metadata, logits_rows_selected=True)
         return self.logits_processor(
             input_ids, hidden_states, self.lm_head, logits_metadata
         )

@@ -1273,6 +1273,13 @@ class CacheGroupRouter(AttentionBackend):
     def history_prefill_plan(self):
         return self._sole_leaf("history_prefill_plan").history_prefill_plan()
 
+    def identity_workspace_slots(
+        self, rows: int, device: torch.device | str
+    ) -> torch.Tensor:
+        return self._sole_leaf("identity_workspace_slots").identity_workspace_slots(
+            rows, device
+        )
+
     # DSA KVP prefill: top-k over KVP pages tiles by the leaf's planned owned width.
 
     def prefill_index_columns(self) -> int | None:

@@ -554,7 +554,10 @@ def _choose_bf16_sparse_decode_splits(
     reductions (e.g. ``s=3`` at 24 tokens and ``s=6`` at 12 tokens on 78-SM H20)
     without inflating split counts that leave the WGMMA iteration count
     unchanged (e.g. ``s=11`` vs ``s=8`` at 6 tokens, or ``s=5`` vs ``s=4`` at
-    14-15 tokens), while preserving 100% lossless BF16 attention.
+    14-15 tokens). Each split invokes ``flash_mla_sparse_fwd``, which returns
+    BF16 split partials and FP32 log-sum-exp values that
+    ``_merge_sparse_splits`` combines in FP32 before casting back to BF16;
+    ``batch_invariant`` callers do not select this kernel.
     """
     if tokens <= 0 or topk < 256 or topk % 128 != 0:
         return 1
@@ -725,7 +728,12 @@ def _merge_sparse_splits(
     out: torch.Tensor | None,
     return_lse: bool,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-    """Combine split-KV BF16 partials and natural-log FP32 LSEs."""
+    """Combine split-KV BF16 partials and natural-log FP32 LSEs in FP32.
+
+    ``flash_mla_sparse_fwd`` writes BF16 per-split outputs (upstream exposes no
+    FP32 partial output mode), so each split is rounded to BF16 before this
+    FP32 log-sum-exp reduction and final cast back to ``partial_out.dtype``.
+    """
     d_v = partial_out.shape[-1]
     direct_out = (
         out is not None

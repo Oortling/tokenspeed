@@ -306,6 +306,7 @@ _BLOCK_FP8_TRAITS = {
         "block_scale_layout": frozenset({"canonical"}),
         "b_scales_contiguous": frozenset({True}),
     },
+    features=frozenset({"mn_major_tma_scales"}),
     priority=Priority.PERFORMANT,
 )
 @register_kernel(
@@ -347,8 +348,10 @@ def deepgemm_mm_fp8_blockscale(
 
     Activations use 1x128 scales and weights use 128x128 scales. Output is
     BF16; a supplied contiguous output buffer is written in place. Hopper
-    converts scale layouts per call; Blackwell consumes prepared packed scales.
-    Unsupported inputs are rejected even for a forced kernel override.
+    consumes TMA-aligned MN-major FP32 activation scales directly (and falls
+    back to DeepGEMM's internal transpose for unaligned or K-major scales);
+    Blackwell consumes prepared packed scales. Unsupported inputs are rejected
+    even for a forced kernel override.
     """
     platform = Platform.get()
     packed = platform.arch_version in (ArchVersion(10, 0), ArchVersion(10, 3))

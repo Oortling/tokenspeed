@@ -78,17 +78,14 @@ def block_fp8_mm(
         )
         return out
 
-    m, k = a.shape
-    n = b.shape[0]
-    sa = deep_gemm.transform_sf_into_required_layout(
-        a_scale, m, k, (1, 128), disable_ue8m0_cast=True
-    )
-    sb = deep_gemm.transform_sf_into_required_layout(
-        b_scale, n, k, (128, 128), disable_ue8m0_cast=True
-    )
+    # DeepGEMM's fp8_gemm_nt internally calls transform_sf_pair_into_required_layout
+    # in C++ (transposing a_scale to TMA-aligned MN-major if needed and validating
+    # canonical FP32 (128, 128) b_scale in place with no kernel launch on SM90).
+    # Passing a_scale/b_scale directly avoids two redundant Python->C++ layout
+    # transform calls per dense GEMM.
     deep_gemm.fp8_gemm_nt(
-        (a, sa),
-        (b, sb),
+        (a, a_scale),
+        (b, b_scale),
         out,
         recipe=(1, 128, 128),
         disable_ue8m0_cast=True,

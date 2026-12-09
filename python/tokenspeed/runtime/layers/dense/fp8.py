@@ -340,10 +340,8 @@ class Fp8LinearMethod(LinearMethodBase):
                     else "float32"
                 )
             )
-            mn_major = (
-                scale_encoding == "float32"
-                and input_2d.dtype == torch.bfloat16
-                and mm_activation_scale_layout(
+            scale_layout = (
+                mm_activation_scale_layout(
                     input_2d,
                     layer.weight,
                     B_scales=layer.weight_scale_inv,
@@ -352,16 +350,24 @@ class Fp8LinearMethod(LinearMethodBase):
                     out_dtype=output_dtype,
                     solution=self._get_block_solution(),
                 )
-                == "mn_major"
+                if scale_encoding == "float32" and input_2d.dtype == torch.bfloat16
+                else "k_major"
             )
-            # The GEMM reads MN-major scales, which this quantizer writes natively.
+            if scale_layout == "mn_major_tma":
+                quant_override = "trtllm_quantize_fp8_mn_major_tma"
+            elif scale_layout == "mn_major":
+                quant_override = "trtllm_quantize_fp8_mn_major"
+            else:
+                quant_override = None
+            # When the GEMM consumes MN-major (or TMA-aligned MN-major) scales,
+            # emit them directly so neither quantizer nor GEMM transposes them.
             input_2d, block_scale = quantize_fp8(
                 input_2d,
                 granularity="token_group",
                 group_size=self.quant_config.weight_block_size[1],
                 scale_encoding=scale_encoding,
-                enable_pdl=pdl_enabled() and not mn_major,
-                override="trtllm_quantize_fp8_mn_major" if mn_major else None,
+                enable_pdl=pdl_enabled() and quant_override is None,
+                override=quant_override,
             )
         output = mm(
             input_2d,

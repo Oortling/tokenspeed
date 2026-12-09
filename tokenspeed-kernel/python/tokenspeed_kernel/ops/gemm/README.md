@@ -59,13 +59,17 @@ This scale check is conservative even when a layout copy would align the view.
 Online quantization supplies freshly allocated, aligned activations and scales.
 
 Activation-scale storage is part of selection. CuTe-DSL reads MN-major scales
-(`stride(0) == 1`) in place and FlashInfer reads K-major ones; each registration
-declares this as `a_scales_layout`, and `mm` derives the trait from `A_scales`.
-A one-row or one-column tensor fits both. Callers that quantize first ask
-`mm_activation_scale_layout` which layout the selected kernel reads, so neither
-the quantizer nor the GEMM copies scales into another layout. Online
-quantization writes K-major scales and transposes them explicitly when the
-selected kernel reads MN-major.
+(`stride(0) == 1`) in place, Hopper DeepGEMM reads 16-byte TMA-aligned MN-major
+scales (`mn_major_tma`, token stride padded to four FP32 elements) without an
+internal transpose, and FlashInfer reads K-major ones; each registration
+declares its layout via `a_scales_layout` or the `mn_major_tma_scales` feature,
+and `mm` derives the trait from `A_scales`. A one-row or one-column tensor fits
+both orders. Callers that quantize first ask `mm_activation_scale_layout` which
+layout the selected kernel reads, so neither the quantizer nor the GEMM copies
+scales into another layout. Online quantization emits `mn_major_tma` directly
+for BF16 1x128 FP32 kernels declaring `mn_major_tma_scales`, and otherwise
+writes K-major scales and transposes them explicitly when the selected kernel
+reads MN-major.
 
 ## Dense FP32 output
 

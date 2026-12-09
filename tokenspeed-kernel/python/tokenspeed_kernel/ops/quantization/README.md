@@ -71,7 +71,10 @@ unchanged.
 Here MN-major refers to scale storage: for activation scales, the M (token)
 dimension is contiguous. It does not prescribe the weight matrix layout.
 Rows are not padded, so MN-major storage alone does not guarantee TMA
-alignment.
+alignment. `override="trtllm_quantize_fp8_mn_major_tma"` (SM89+) additionally
+pads the token stride of the `[K / 128, ceil(M / 4) * 4]` backing buffer to
+four FP32 elements (16 bytes) so Hopper DeepGEMM consumes the `[M, K / 128]`
+view directly without launching a scale-transpose kernel.
 
 The TRT-LLM kernel writes either layout directly, so neither entry copies its
 scales. The TRT-LLM CuTe-DSL block-FP8 GEMM reads MN-major scales in place,

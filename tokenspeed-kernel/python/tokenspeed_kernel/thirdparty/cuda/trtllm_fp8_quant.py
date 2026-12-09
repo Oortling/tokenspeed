@@ -51,7 +51,11 @@ def _load_trtllm_fp8_quant_module():
 
 
 def fp8_quantize_1x128(
-    x: torch.Tensor, use_ue8m0: bool, *, mn_major: bool
+    x: torch.Tensor,
+    use_ue8m0: bool,
+    *,
+    mn_major: bool,
+    tma_aligned: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Quantize BF16 ``[M, N]`` to FP8 E4M3 with one FP32 scale per 1x128 group.
 
@@ -59,13 +63,20 @@ def fp8_quantize_1x128(
         x: Contiguous BF16 CUDA ``[M, N]`` with ``N % 16 == 0``.
         use_ue8m0: Round each dequant scale up to a power of two.
         mn_major: Store the scales MN-major instead of K-major.
+        tma_aligned: With ``mn_major=True``, pad the token stride of the
+            ``[ceil(N / 128), ceil(M / 4) * 4]`` backing buffer to 16 bytes
+            (4 FP32 elements) so Hopper DeepGEMM reads the ``[M, ceil(N / 128)]``
+            view directly without a scale-transpose kernel.
 
     Returns:
         FP8 ``[M, N]`` codes (a row slice of an ``[ceil(M / 4) * 4, N]``
         buffer) and the FP32 dequant scales as ``[M, ceil(N / 128)]``:
         contiguous, or with ``mn_major`` the transpose of a contiguous
-        ``[ceil(N / 128), M]``.
+        ``[ceil(N / 128), M]`` (or sliced ``[ceil(N / 128), ceil(M / 4) * 4]``
+        when ``tma_aligned=True``).
     """
+    if tma_aligned and not mn_major:
+        raise ValueError("tma_aligned requires mn_major=True")
     if not x.is_cuda or not x.is_contiguous():
         raise ValueError("fp8_quantize_1x128 requires a contiguous CUDA tensor")
     if x.dtype != torch.bfloat16:
@@ -78,13 +89,18 @@ def fp8_quantize_1x128(
     m_padded = (m + 3) // 4 * 4
     groups = (n + 127) // 128
     values = torch.empty((m_padded, n), dtype=torch.float8_e4m3fn, device=x.device)
-    shape = (groups, m) if mn_major else (m, groups)
+    scale_rows = m_padded if tma_aligned else m
+    shape = (groups, scale_rows) if mn_major else (m, groups)
     scales = torch.empty(shape, dtype=torch.float32, device=x.device)
-    group_stride, row_stride = (m, 1) if mn_major else (1, groups)
+    group_stride, row_stride = (scale_rows, 1) if mn_major else (1, groups)
     _load_trtllm_fp8_quant_module().fp8_quantize_1x128(
         values, scales, x, bool(use_ue8m0), group_stride, row_stride
     )
-    return values[:m], scales.t() if mn_major else scales
+    if mn_major:
+        scales_out = scales[:, :m].t() if tma_aligned else scales.t()
+    else:
+        scales_out = scales
+    return values[:m], scales_out
 
 
 def quantize_e4m3_activation(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:

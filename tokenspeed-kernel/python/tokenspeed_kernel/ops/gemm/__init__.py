@@ -372,6 +372,22 @@ def _online_quantize_mxfp8(
         "gluon_mm_mxfp8_ue8m0_gfx1250",
         "gluon_mm_mxfp8_ue8m0_largem_gfx1250",
     }
+    if (
+        kernel_name is not None
+        and _reads_mn_major_tma_scales(kernel_name)
+        and A.dtype == torch.bfloat16
+        and scale_encoding == "float32"
+        and block_size[1] == 128
+        and A.shape[-1] % 16 == 0
+    ):
+        return quantize_fp8(
+            A,
+            granularity="token_group",
+            group_size=128,
+            scale_encoding="float32",
+            enable_pdl=False,
+            override="trtllm_quantize_fp8_mn_major_tma",
+        )
     return quantize_fp8(
         A,
         granularity="token_group",
@@ -412,6 +428,11 @@ def _reads_mn_major_scales(kernel_name: str) -> bool:
     return spec is not None and spec.traits.get("a_scales_layout") == frozenset(
         {"mn_major"}
     )
+
+
+def _reads_mn_major_tma_scales(kernel_name: str) -> bool:
+    spec = KernelRegistry.get().get_by_name(kernel_name)
+    return spec is not None and "mn_major_tma_scales" in spec.features
 
 
 def _validate_gemm_out(
@@ -715,8 +736,10 @@ def mm_activation_scale_layout(
         override: Kernel name, as passed to ``mm``.
 
     Returns:
-        ``"mn_major"`` when the kernel ``mm`` selects reads MN-major
-        activation scales, otherwise ``"k_major"``.
+        ``"mn_major_tma"`` when the kernel ``mm`` selects consumes 16-byte
+        TMA-aligned MN-major activation scales directly (e.g. Hopper DeepGEMM),
+        ``"mn_major"`` when it reads dense MN-major activation scales,
+        otherwise ``"k_major"``.
     """
     override = resolve_kernel_override("gemm", "mm", override)
     out_dtype = out_dtype or (out.dtype if out is not None else A.dtype)
@@ -745,6 +768,8 @@ def mm_activation_scale_layout(
     kernel = select_kernel(
         "gemm", "mm", signature, traits=traits, solution=solution, override=override
     )
+    if _reads_mn_major_tma_scales(kernel.name):
+        return "mn_major_tma"
     return "mn_major" if _reads_mn_major_scales(kernel.name) else "k_major"
 
 

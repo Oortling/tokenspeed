@@ -491,6 +491,108 @@ def _fused_scoring_topk(
     return True
 
 
+# DeepGEMM's SM90 `sm90_paged_mqa_logits_metadata` compiles a separate nvcc
+# kernel for every unseen `align(batch_size, 32)` and requires
+# `aligned_batch_size * sizeof(int32) <= SM90ArchSpec::smem_capacity` (232448 B
+# -> 58112 rows). Padding `context_lens` with zero-length tail rows to a small
+# fixed set of 32-aligned buckets eliminates 4-5s serving-time JIT stalls while
+# keeping the schedule metadata bitwise identical after clamping the sentinel.
+_SM90_PAGED_MQA_MAX_BUCKET = 58112
+_SM90_PAGED_MQA_BUCKETS: tuple[int, ...] = (
+    32,
+    64,
+    128,
+    256,
+    512,
+    1024,
+    2048,
+    4096,
+    8192,
+    16384,
+    32768,
+    _SM90_PAGED_MQA_MAX_BUCKET,
+)
+
+
+def _sm90_paged_mqa_bucket_size(batch_size: int) -> int:
+    """Round an SM90 paged MQA batch size up to a fixed 32-aligned JIT bucket."""
+    if batch_size <= 0:
+        return batch_size
+    for bucket in _SM90_PAGED_MQA_BUCKETS:
+        if batch_size <= bucket:
+            return bucket
+    return batch_size
+
+
+def _get_paged_mqa_logits_metadata(
+    context_lens: torch.Tensor,
+    page_size: int,
+    num_sms: int,
+    *,
+    indices: torch.Tensor | None,
+    metadata_fn: Callable[..., torch.Tensor],
+    allow_zero_total: bool = True,
+) -> torch.Tensor:
+    """Compute paged MQA schedule metadata, bucket-padding batch size on SM90.
+
+    Note: DeepGEMM's SM90 metadata kernel allocates ``align(batch_size, 32)``
+    ints in dynamic SMEM and indexes ``prefix_sum[batch_size]`` when all
+    context lengths are zero. When ``allow_zero_total=True`` (default), every
+    ``orig_batch_size < 58112`` is kept strictly below its 32-aligned cubin
+    size (skipping copies whenever ``orig_batch_size % 32 != 0`` already
+    matches the target bucket, and padding to ``target_bucket - 1``
+    otherwise). Callers that guarantee ``total > 0`` (e.g. clamped
+    ``scoring_lengths >= 1``) may pass ``allow_zero_total=False`` so exact
+    bucket sizes (``32, 64, 128, ...``) bypass padding zero-copy into their
+    exact cubin without upshifting to a 2x SMEM bucket. Callers at the
+    physical SM90 SMEM ceiling (``orig_batch_size >= 58112``) pass through
+    unpadded and must supply non-zero context lengths.
+    """
+    if (
+        not current_platform().is_hopper
+        or indices is not None
+        or context_lens.ndim != 2
+    ):
+        return metadata_fn(context_lens, page_size, num_sms, indices=indices)
+    orig_batch_size, next_n = context_lens.shape
+    if orig_batch_size <= 0 or next_n <= 0:
+        return metadata_fn(context_lens, page_size, num_sms, indices=None)
+    aligned_orig = ((orig_batch_size + 31) // 32) * 32
+    if allow_zero_total:
+        # Pick target_bucket strictly > orig_batch_size (up to the SM90 SMEM ceiling)
+        # so padded_rows = target_bucket - 1 < align(padded_rows, 32) == target_bucket.
+        # Unpadded non-32-multiples whose aligned_orig already hits target_bucket
+        # also satisfy orig_batch_size < aligned_orig (zero-copy AND SMEM-safe).
+        target_bucket = _sm90_paged_mqa_bucket_size(orig_batch_size + 1)
+        zero_copy = orig_batch_size >= _SM90_PAGED_MQA_MAX_BUCKET or (
+            orig_batch_size < aligned_orig and target_bucket <= aligned_orig
+        )
+    else:
+        # Caller guarantees total > 0, so binary search always ends with
+        # q_idx < orig_batch_size and exact bucket sizes are SMEM-safe zero-copy.
+        target_bucket = _sm90_paged_mqa_bucket_size(orig_batch_size)
+        zero_copy = (
+            orig_batch_size >= _SM90_PAGED_MQA_MAX_BUCKET
+            or target_bucket <= aligned_orig
+        )
+    if zero_copy:
+        return metadata_fn(context_lens, page_size, num_sms, indices=None)
+    padded_rows = target_bucket - 1
+    padded = context_lens.new_empty((padded_rows, next_n))
+    padded[:orig_batch_size].copy_(context_lens)
+    padded[orig_batch_size:].zero_()
+    plan = metadata_fn(padded, page_size, num_sms, indices=None)
+    # Zero tail rows contribute 0 KV segments, so SM entries [0 : num_sms] match
+    # an unpadded launch bit-for-bit whenever total > 0, while the end sentinel
+    # [num_sms, 0] (and all entries if total == 0) carries `bucket * atoms`.
+    # Clamping column 0 back to `orig_batch_size * atoms` restores exact bitwise
+    # parity and keeps sm90_fp8_paged_mqa_logits strictly within [0, orig_batch_size).
+    next_n_atom = 2 if next_n >= 2 else 1
+    num_next_n_atoms = (next_n + next_n_atom - 1) // next_n_atom
+    plan[:, 0].clamp_max_(orig_batch_size * num_next_n_atoms)
+    return plan
+
+
 if _HAS_DEEP_GEMM:
     prepare_cuda_toolkit_env()
     import deep_gemm
@@ -505,11 +607,12 @@ if _HAS_DEEP_GEMM:
     ) -> torch.Tensor:
         if deep_gemm.get_pdl() != pdl_enabled():
             deep_gemm.set_pdl(pdl_enabled())
-        refreshed = deep_gemm.get_paged_mqa_logits_metadata(
+        refreshed = _get_paged_mqa_logits_metadata(
             seq_lens_2d,
             page_size,
             deep_gemm.get_num_sms(),
             indices=_request_rows(seq_lens_2d.shape[0], seq_lens_2d.device),
+            metadata_fn=deep_gemm.get_paged_mqa_logits_metadata,
         )
         if out is None:
             with torch.inference_mode(False):
@@ -1251,8 +1354,13 @@ if _HAS_DEEP_GEMM:
         # every dummy score using the original (zero) lengths below.
         scoring_lengths = lengths.clamp_min(1)
         rows = _request_rows(queries[0].shape[0], queries[0].device)
-        plan = deep_gemm.get_paged_mqa_logits_metadata(
-            scoring_lengths, page_size, deep_gemm.get_num_sms(), indices=rows
+        plan = _get_paged_mqa_logits_metadata(
+            scoring_lengths,
+            page_size,
+            deep_gemm.get_num_sms(),
+            indices=rows,
+            metadata_fn=deep_gemm.get_paged_mqa_logits_metadata,
+            allow_zero_total=False,
         )
         logits = deep_gemm.fp8_fp4_paged_mqa_logits(
             queries,

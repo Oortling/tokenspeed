@@ -438,6 +438,7 @@ def test_forward_opens_decode_topk_fork_scope_with_exact_enable_condition(
     assert scope_calls == [expect_enable]
     assert core_inside_scope == [True]
 
+
 def test_forward_empty_batch_returns_before_fork_scope() -> None:
     attn = GlmMoeDsaAttention.__new__(GlmMoeDsaAttention)
     nn.Module.__init__(attn)
@@ -733,9 +734,6 @@ def test_nextn_keeps_draft_overlap_disabled(
     )
 
 
-@pytest.mark.parametrize("vocab_size", [512, 500])
-
-
 # ---------------------------------------------------------------------------
 # NextN set_embed_and_head layout reconciliation (TP>1 embed fix)
 # ---------------------------------------------------------------------------
@@ -930,6 +928,7 @@ def test_nextn_set_embed_and_head_handles_none_arguments_and_v32_inheritance() -
     assert draft.lm_head.weight is orig_head_weight
 
 
+@pytest.mark.parametrize("vocab_size", [512, 500])
 @pytest.mark.parametrize(
     (
         "attn_dp_size",
@@ -1172,3 +1171,33 @@ def test_decode_topk_fork_records_cross_stream_tensors_only_outside_capture(
     backend.sparse_topk = SparseTopKShare()
     attn.forward_dsa_core(positions, hidden, q_norm, latent, ctx, comm)
     assert recorded == []
+
+
+def test_nextn_set_embed_and_head_rejects_mismatched_head_shape_atomically() -> None:
+    """Mismatched head shape raises ValueError before mutating embed_tokens."""
+    draft = GlmMoeDsaForCausalLMNextN.__new__(GlmMoeDsaForCausalLMNextN)
+    nn.Module.__init__(draft)
+    draft.model = nn.Module()
+    orig_embed = VocabParallelEmbedding(
+        512, 8, params_dtype=torch.bfloat16, tp_rank=0, tp_size=4, tp_group=[0, 1, 2, 3]
+    )
+    orig_embed_weight = orig_embed.weight
+    draft.model.embed_tokens = orig_embed
+    draft.lm_head = ParallelLMHead(
+        512, 8, params_dtype=torch.bfloat16, tp_rank=0, tp_size=4, tp_group=[0, 1, 2, 3]
+    )
+    orig_head_weight = draft.lm_head.weight
+
+    replicated_embed = nn.Parameter(
+        torch.ones((512, 8), dtype=torch.bfloat16), requires_grad=False
+    )
+    wrong_head = nn.Parameter(
+        torch.ones((512, 8), dtype=torch.bfloat16), requires_grad=False
+    )
+    with pytest.raises(ValueError, match="Cannot share target lm_head of shape"):
+        draft.set_embed_and_head(replicated_embed, wrong_head)
+
+    # Atomic: neither embed_tokens nor lm_head was mutated on failure.
+    assert draft.model.embed_tokens is orig_embed
+    assert draft.model.embed_tokens.weight is orig_embed_weight
+    assert draft.lm_head.weight is orig_head_weight

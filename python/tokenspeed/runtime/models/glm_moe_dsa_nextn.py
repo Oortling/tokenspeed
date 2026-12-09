@@ -234,37 +234,56 @@ class GlmMoeDsaForCausalLMNextN(DeepseekNextNWeights, GlmMoeDsaForCausalLM):
         return None
 
     def set_embed_and_head(
-        self, embed: nn.Parameter | None, head: nn.Parameter | None
+        self,
+        embed: nn.Parameter | None,
+        head: nn.Parameter | None,
     ) -> None:
-        if embed is not None:
-            cur = self.model.embed_tokens
-            if embed.shape != cur.weight.shape:
-                # Target DP models hold a replicated [padded_vocab, hidden]
-                # embedding while the draft defaults to TP-sharded weights.
-                # Rebuild a matching replicated VocabParallelEmbedding before
-                # sharing so embedding lookups never use stale TP offsets.
-                if (
-                    embed.ndim != 2
-                    or embed.shape[1] != cur.weight.shape[1]
-                    or embed.shape[0] < cur.org_vocab_size
-                ):
-                    raise ValueError(
-                        f"Incompatible shared embed_tokens shape {tuple(embed.shape)} "
-                        f"for draft embed_tokens (expected {tuple(cur.weight.shape)} "
-                        f"or replicated [{cur.org_vocab_size}+, {cur.weight.shape[1]}])"
-                    )
-                self.model.embed_tokens = VocabParallelEmbedding(
-                    embed.shape[0],
-                    embed.shape[1],
-                    org_num_embeddings=cur.org_vocab_size,
+        if embed is None:
+            raise ValueError(
+                f"{type(self).__name__} shares the target embedding and cannot "
+                "keep its own; it is not a pipeline-capable draft."
+            )
+        current_embed = self.model.embed_tokens
+        rebuilt_embed = None
+        if embed.shape != current_embed.weight.shape:
+            # Target GlmMoeDsaModel keeps a replicated (tp_size=1) embedding
+            # while DeepseekModelNextN defaults to attn-TP vocab sharding;
+            # rebuild on meta to match the target layout without allocating HBM.
+            with torch.device("meta"):
+                replicated = VocabParallelEmbedding(
+                    current_embed.num_embeddings,
+                    current_embed.embedding_dim,
                     params_dtype=embed.dtype,
-                    tp_rank=0,
-                    tp_size=1,
-                    tp_group=None,
+                    org_num_embeddings=current_embed.org_vocab_size,
+                    padding_size=current_embed.padding_size,
+                    prefix="model.embed_tokens",
                 )
-            self.model.embed_tokens.weight = embed
+            if embed.shape != replicated.weight.shape:
+                raise ValueError(
+                    f"Cannot share target embed of shape {tuple(embed.shape)}: "
+                    f"draft expects {tuple(current_embed.weight.shape)} "
+                    f"(sharded) or {tuple(replicated.weight.shape)} (replicated)."
+                )
+            rebuilt_embed = replicated
+        if head is not None and head.shape != self.lm_head.weight.shape:
+            raise ValueError(
+                f"Cannot share target lm_head of shape {tuple(head.shape)}: "
+                f"draft expects {tuple(self.lm_head.weight.shape)}."
+            )
+        if rebuilt_embed is not None:
+            self.model.embed_tokens = rebuilt_embed
+        del current_embed
+        del self.model.embed_tokens.weight
+        self.model.embed_tokens.weight = embed
         if head is not None:
+            del self.lm_head.weight
             self.lm_head.weight = head
+        if embed.device.type == "npu":
+            torch.npu.empty_cache()
+            torch.npu.synchronize()
+        elif embed.device.type == "cuda":
+            torch.cuda.empty_cache()
+            torch.cuda.synchronize()
 
     def checkpoint_weight_name_filter(self, name: str) -> bool:
         """Shard preselection for ``load_weights`` (see DefaultModelLoader).

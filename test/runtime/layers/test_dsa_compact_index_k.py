@@ -595,6 +595,84 @@ def test_compact_index_k_preserves_qcp_workspace_and_heterogeneous_kvp_fields() 
     } == full_layers
 
 
+def test_subclass_get_index_k_buffer_preserves_none_contract() -> None:
+    """Overriding subclasses (e.g. LongCat2DSATokenToKVPool) receive None from
+    super().get_index_k_buffer() on missing planes so they can raise their own
+    domain-specific ValueError, while non-overriding subclasses still fail fast."""
+    full_layers = frozenset({0})
+    cfg = _attn_config(
+        _dsa_spec(index_k_layer_ids=full_layers, num_index_k_total_layers=2)
+    )
+    recipe = _recipe(num_target_layers=2, target_config=cfg, num_lcm_blocks=1)
+    groups = recipe.groups()
+    specs = tuple(spec for spec, _ in groups)
+    layout = pack(
+        groups,
+        prefix_granularity=recipe.prefix_granularity,
+        cache_blocks_per_lcm_block=recipe.packing(groups),
+        alignment=recipe.alignment,
+        max_padding_fraction=recipe.max_padding_fraction,
+    )
+    plan = layout.bind(1)
+
+    class _CustomPluginPool(DSATokenToKVPool):
+        def get_index_k_buffer(self, layer_id: int) -> torch.Tensor:
+            buffer = super().get_index_k_buffer(layer_id)
+            if buffer is None:
+                raise ValueError(f"attention layer {layer_id} has no index-key plane")
+            return buffer
+
+    class _PlainSubclassPool(DSATokenToKVPool):
+        pass
+
+    _, plugin_pool = make_pool(
+        _CustomPluginPool,
+        plan,
+        device="cpu",
+        model_dtype=torch.bfloat16,
+        dtype=torch.bfloat16,
+        quant_method="none",
+        kv_lora_rank=_KV_LORA_RANK,
+        qk_rope_head_dim=_QK_ROPE_DIM,
+        layer_num=2,
+        rank=0,
+        index_head_dim=_INDEX_HEAD_DIM,
+        cache_group_specs=specs,
+        token_capacity=_PAGE_SIZE,
+    )
+    waited: list[int] = []
+    plugin_pool.register_layerwise_load_tracker(
+        SimpleNamespace(wait_for_layer=waited.append)
+    )
+    assert plugin_pool.get_index_k_buffer(0).dtype == torch.uint8
+    assert waited == [0]
+    with pytest.raises(ValueError, match="no index-key plane"):
+        plugin_pool.get_index_k_buffer(1)
+    assert waited == [0]
+    with pytest.raises(ValueError, match="no index-key plane"):
+        plugin_pool.gather_index_k_rows(
+            1, torch.tensor([0]), index_k_format="fp8_scaled"
+        )
+
+    _, plain_pool = make_pool(
+        _PlainSubclassPool,
+        plan,
+        device="cpu",
+        model_dtype=torch.bfloat16,
+        dtype=torch.bfloat16,
+        quant_method="none",
+        kv_lora_rank=_KV_LORA_RANK,
+        qk_rope_head_dim=_QK_ROPE_DIM,
+        layer_num=2,
+        rank=0,
+        index_head_dim=_INDEX_HEAD_DIM,
+        cache_group_specs=specs,
+        token_capacity=_PAGE_SIZE,
+    )
+    with pytest.raises(ValueError, match="has no DSA index-K plane"):
+        plain_pool.get_index_k_buffer(1)
+
+
 def test_compact_index_k_host_storage_and_transfer_geometry_mixed_slices(
     monkeypatch,
 ) -> None:
@@ -702,6 +780,37 @@ def test_compact_index_k_host_storage_and_transfer_geometry_mixed_slices(
         (9, 2),
     )
     assert geometry.host_rows.shape[0] == 11
+
+
+def test_in_tree_dsa_pool_subclasses_preserve_missing_index_k_errors() -> None:
+    """In-tree DSATokenToKVPool subclasses retain their domain-specific missing
+    index-K error messages and skip layerwise_load_tracker waits on None."""
+    from tokenspeed.runtime.layers.attention.kv_cache.dots3_note import (
+        Dots3NoteTokenToKVPool,
+    )
+    from tokenspeed.runtime.layers.attention.kv_cache.hybrid_kda import (
+        HybridKDADSATokenToKVPool,
+    )
+
+    dots = object.__new__(Dots3NoteTokenToKVPool)
+    dots.index_k_buffer = [torch.zeros((2, 64, 132), dtype=torch.uint8), None]
+    dots_waited: list[int] = []
+    dots.layerwise_load_tracker = SimpleNamespace(wait_for_layer=dots_waited.append)
+    assert dots.get_index_k_buffer(0).shape == (2, 64 * 132)
+    assert dots_waited == [0]
+    with pytest.raises(ValueError, match="SWA layer 1 has no index-K cache"):
+        dots.get_index_k_buffer(1)
+    assert dots_waited == [0]
+
+    hybrid = object.__new__(HybridKDADSATokenToKVPool)
+    hybrid.index_k_buffer = [torch.zeros((2, 64, 132), dtype=torch.uint8), None]
+    hybrid_waited: list[int] = []
+    hybrid.layerwise_load_tracker = SimpleNamespace(wait_for_layer=hybrid_waited.append)
+    assert hybrid.get_index_k_buffer(0).shape == (2, 64, 132)
+    assert hybrid_waited == [0]
+    with pytest.raises(ValueError, match="layer 1 has no DSA index-K plane"):
+        hybrid.get_index_k_buffer(1)
+    assert hybrid_waited == [0]
 
 
 def test_resolve_dsa_index_k_layer_ids_filters_non_dsa_hybrid_layers() -> None:

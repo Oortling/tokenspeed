@@ -135,7 +135,13 @@ class DSATokenToKVPool(MLATokenToKVPool):
     def get_index_k_buffer(self, layer_id: int) -> torch.Tensor:
         buffer = self.index_k_buffer[layer_id]
         if buffer is None:
-            raise ValueError(f"layer {layer_id} has no DSA index-K plane")
+            # Subclasses that override get_index_k_buffer (e.g. LongCat2,
+            # Dots3Note, HybridKDA) call super() and translate a missing plane
+            # into a domain-specific ValueError; return None to them instead of
+            # preempting their message, while failing fast for base callers.
+            if type(self).get_index_k_buffer is DSATokenToKVPool.get_index_k_buffer:
+                raise ValueError(f"layer {layer_id} has no DSA index-K plane")
+            return None  # type: ignore[return-value]
         if self.layerwise_load_tracker is not None:
             self.layerwise_load_tracker.wait_for_layer(layer_id)
         return buffer

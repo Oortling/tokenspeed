@@ -1742,12 +1742,6 @@ def test_nextn_forward_scopes_report_collective_sizing_to_draft_narrowing(
         assert observed_collective_tokens == [2 if has_narrowing else None]
 
 
-@pytest.mark.parametrize(
-    ("tp_batch_invariant", "expect_dense_bi"),
-    [("attn+dense", True), ("attn", False), ("none", False)],
-)
-
-
 def test_nextn_forward_aligns_idle_dp_rank_collective_sizing_without_draft_narrowing() -> (
     None
 ):
@@ -1877,6 +1871,10 @@ def test_nextn_forward_aligns_idle_dp_rank_collective_sizing_without_draft_narro
     }
 
 
+@pytest.mark.parametrize(
+    ("tp_batch_invariant", "expect_dense_bi"),
+    [("attn+dense", True), ("attn", False), ("none", False)],
+)
 def test_decoder_layer_inherits_dense_batch_invariant_for_attn_plus_dense(
     monkeypatch: pytest.MonkeyPatch,
     tp_batch_invariant: str,
@@ -2684,6 +2682,250 @@ def test_dsa_backend_identity_workspace_slots_shared_with_draft_and_cleared_on_r
     del workspace, target, draft, t_slots, d_slots, d_grown, t_after_grow, reallocated
     gc.collect()
     assert ws_key not in dsa_mod._WORKSPACE_IDENTITY_SLOTS
+
+
+def test_nextn_forward_does_not_over_narrow_unnarrowed_multi_token_non_qcp() -> None:
+    """Active unnarrowed non-QCP NextN forward preserves input_num_tokens for collectives."""
+    mapping = Mapping(rank=0, world_size=2, attn_tp_size=2, moe_ep_size=2)
+    cm = CommManager(
+        mapping=mapping,
+        layer_id=0,
+        is_moe=True,
+        prev_is_moe=False,
+        dense_batch_invariant=False,
+        query_sharded=False,
+    )
+    draft = GlmMoeDsaForCausalLMNextN.__new__(GlmMoeDsaForCausalLMNextN)
+    nn.Module.__init__(draft)
+    draft.mapping = mapping
+
+    seen_scattered: list[list[int]] = []
+    seen_collective_num: list[int | None] = []
+    seen_collective_global: list[list[int] | None] = []
+
+    def fake_model(input_ids, positions, ctx, captured_hidden_states=None):
+        del input_ids, positions, captured_hidden_states
+        seen_collective_num.append(ctx.collective_num_tokens)
+        seen_collective_global.append(ctx.collective_global_num_tokens)
+        seen_scattered.append(cm.attn_tp_group_scattered_num_tokens(ctx))
+        return torch.zeros((ctx.input_num_tokens, 8)), None
+
+    draft.model = fake_model
+    draft.lm_head = None
+    draft.logits_processor = lambda _ids, h, _head, _meta: h
+
+    # 1. Active unnarrowed multi-token forward (bs=2, input_num_tokens=4, draft_narrowing=None):
+    # must NOT report bs=2 -> scattered counts stay [2, 2], not [1, 1].
+    ctx_unnarrowed = ForwardContext(
+        attn_backend=None,
+        token_to_kv_pool=None,
+        bs=2,
+        num_extends=2,
+        input_num_tokens=4,
+        forward_mode=ForwardMode.EXTEND,
+        output_layout=None,
+        draft_narrowing=None,
+        query_shard=None,
+        global_bs=[2],
+        global_num_tokens=[4],
+    )
+    draft.forward(
+        ctx_unnarrowed,
+        torch.zeros(4, dtype=torch.long),
+        torch.arange(4, dtype=torch.long),
+    )
+    assert seen_collective_num == [None]
+    assert seen_collective_global == [None]
+    assert seen_scattered == [[2, 2]]
+
+    # 2. Active narrowed forward (draft_narrowing != None): narrows to bs=2 -> [1, 1].
+    seen_scattered.clear()
+    seen_collective_num.clear()
+    seen_collective_global.clear()
+    ctx_narrowed = ForwardContext(
+        attn_backend=None,
+        token_to_kv_pool=None,
+        bs=2,
+        num_extends=2,
+        input_num_tokens=4,
+        forward_mode=ForwardMode.EXTEND,
+        output_layout=None,
+        draft_narrowing=SimpleNamespace(),
+        query_shard=None,
+        global_bs=[2],
+        global_num_tokens=[4],
+    )
+    draft.forward(
+        ctx_narrowed,
+        torch.zeros(4, dtype=torch.long),
+        torch.arange(4, dtype=torch.long),
+    )
+    assert seen_collective_num == [2]
+    assert seen_collective_global == [[2]]
+    assert seen_scattered == [[1, 1]]
+
+    # 3. Idle non-QCP DP rank (draft_narrowing=None, forward_mode=IDLE): still reports global_bs.
+    seen_scattered.clear()
+    seen_collective_num.clear()
+    seen_collective_global.clear()
+    ctx_idle = ForwardContext(
+        attn_backend=None,
+        token_to_kv_pool=None,
+        bs=0,
+        num_extends=0,
+        input_num_tokens=0,
+        forward_mode=ForwardMode.IDLE,
+        output_layout=None,
+        draft_narrowing=None,
+        query_shard=None,
+        global_bs=[2, 0],
+        global_num_tokens=[4, 0],
+    )
+    draft.forward(
+        ctx_idle,
+        torch.zeros(0, dtype=torch.long),
+        torch.zeros(0, dtype=torch.long),
+    )
+    assert seen_collective_num == [0]
+    assert seen_collective_global == [[2, 0]]
+
+
+def _gloo_dp2_tp2_ep4_nextn_worker(rank: int, rendezvous: str) -> None:
+    """4-rank gloo worker: DP2 / attn_tp=2 / EP4 NextN Step-0 narrowing with 0-row rank & IDLE DP group."""
+    mapping = Mapping(
+        rank=rank,
+        world_size=_GLOO_WORLD,
+        attn_dp_size=2,
+        attn_tp_size=2,
+        dense_tp_size=4,
+        dense_dp_size=1,
+        moe_tp_size=1,
+        moe_ep_size=4,
+        nprocs_per_node=_GLOO_WORLD,
+    )
+    _gloo_init(rank, rendezvous, mapping)
+    try:
+        global_server_args_dict["moe_combine_order"] = "rank"
+        cm = CommManager(
+            mapping=mapping,
+            layer_id=0,
+            is_moe=True,
+            prev_is_moe=False,
+            dense_batch_invariant=False,
+            query_sharded=False,
+        )
+        assert not cm.use_all_reduce(is_moe=True)
+
+        # DP group 0 (ranks 0, 1): 1 request with 2-token verify window -> narrows to bs=1,
+        # so attn_tp=2 scatters [1, 0] (rank 1 holds 0 scattered rows!).
+        # DP group 1 (ranks 2, 3): IDLE (bs=0, input_num_tokens=0, draft_narrowing=None).
+        is_dp0 = mapping.attn.dp_rank == 0
+        own_tokens = 2 if is_dp0 else 0
+        own_bs = 1 if is_dp0 else 0
+        ctx = ForwardContext(
+            attn_backend=None,
+            token_to_kv_pool=None,
+            bs=own_bs,
+            num_extends=0,
+            input_num_tokens=own_tokens,
+            forward_mode=ForwardMode.DECODE if is_dp0 else ForwardMode.IDLE,
+            output_layout=None,
+            gather_ids=torch.tensor([1], dtype=torch.long) if is_dp0 else None,
+            draft_narrowing=SimpleNamespace() if is_dp0 else None,
+            all_decode_or_idle=True,
+            global_num_tokens=[2, 2, 0, 0],
+            global_bs=[1, 1, 0, 0],
+            query_shard=None,
+        )
+
+        # Deterministic per-TP-rank attention partials + narrowed residual on DP0.
+        hidden_dim = _GLOO_HIDDEN
+        vocab_size = 64
+        gen = torch.Generator().manual_seed(101)
+        part0 = torch.randn(1, hidden_dim, generator=gen)
+        part1 = torch.randn(1, hidden_dim, generator=gen)
+        res_full = torch.randn(1, hidden_dim, generator=gen)
+        lm_w = torch.randn(vocab_size, hidden_dim, generator=gen) / (hidden_dim**0.5)
+
+        draft = GlmMoeDsaForCausalLMNextN.__new__(GlmMoeDsaForCausalLMNextN)
+        nn.Module.__init__(draft)
+        draft.mapping = mapping
+        draft.lm_head = ReplicatedLinear(
+            hidden_dim, vocab_size, bias=False, params_dtype=torch.float32
+        )
+        with torch.no_grad():
+            draft.lm_head.weight.copy_(lm_w)
+        draft.logits_processor = LogitsProcessor(
+            SimpleNamespace(vocab_size=vocab_size, hidden_size=hidden_dim),
+            skip_all_gather=True,
+            do_argmax=True,
+            tp_rank=mapping.lm_head.tp_rank,
+            tp_size=mapping.lm_head.tp_size,
+            tp_group=mapping.lm_head.tp_group,
+            attn_tp_size=mapping.attn.tp_size,
+            dp_lm_head_tp=False,
+        )
+
+        def run_moe_nextn_model(_ids, _pos, c, captured_hidden_states=None):
+            del captured_hidden_states
+            if is_dp0:
+                attn_partial = part0 if mapping.attn.tp_rank == 0 else part1
+                h, r = cm.post_attn_comm(attn_partial, res_full, c)
+                expected_scattered = 1 if mapping.attn.tp_rank == 0 else 0
+                assert h.shape == (expected_scattered, hidden_dim)
+                assert r.shape == (expected_scattered, hidden_dim)
+                # Post-attention residual add before MoE.
+                r = h + r
+                h_in = r.clone()
+            else:
+                h_in = torch.empty((0, hidden_dim), dtype=torch.float32)
+                r = h_in
+
+            # All 4 ranks join real EP4 pre_moe_comm / post_moe_comm collectives.
+            moe_in = cm.pre_moe_comm(h_in, c)
+            assert moe_in.shape == (1, hidden_dim)
+            # Each EP rank contributes (rank + 1) * moe_in -> sum across EP4 is 10 * moe_in.
+            moe_partial = moe_in * float(rank + 1)
+            moe_out, r = cm.post_moe_comm(moe_partial, r, c)
+            expected_own = 1 if rank == 0 else 0
+            assert moe_out.shape == (expected_own, hidden_dim)
+            if not c.forward_mode.is_idle():
+                h_final = moe_out + r
+                h_final, _ = cm.post_final_norm_comm(h_final, r, c)
+                return h_final, None
+            return moe_out, None
+
+        draft.model = run_moe_nextn_model
+        out = draft.forward(
+            ctx,
+            torch.zeros(own_tokens, dtype=torch.long),
+            torch.arange(own_tokens, dtype=torch.long),
+        )
+        assert tuple(out.next_token_logits.shape) == (own_bs, vocab_size)
+        assert tuple(out.next_token_ids.shape) == (own_bs,)
+        if is_dp0:
+            # Expected: r = (part0 + part1) + res_full; h_final = 10 * r + r = 11 * r.
+            expected_h = 11.0 * (part0 + part1 + res_full)
+            expected_logits = expected_h @ lm_w.T
+            torch.testing.assert_close(
+                out.next_token_logits, expected_logits, atol=1e-4, rtol=1e-4
+            )
+            assert torch.equal(
+                out.next_token_ids, torch.argmax(expected_logits, dim=-1)
+            )
+        dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+def test_glm_moe_dsa_dp2_tp2_ep4_nextn_narrowing_gloo(tmp_path) -> None:
+    """4-rank gloo DP2/attn_tp=2/EP4 NextN narrowing with 0-row rank and IDLE DP group."""
+    mp.spawn(
+        _gloo_dp2_tp2_ep4_nextn_worker,
+        args=((tmp_path / "rv_dp2_tp2_ep4").as_uri(),),
+        nprocs=_GLOO_WORLD,
+        join=True,
+    )
 
 
 def _cpu_vocab_parallel_argmax_keys(

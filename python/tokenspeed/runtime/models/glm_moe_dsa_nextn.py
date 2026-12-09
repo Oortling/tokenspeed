@@ -191,9 +191,17 @@ class GlmMoeDsaForCausalLMNextN(DeepseekNextNWeights, GlmMoeDsaForCausalLM):
             if ctx.query_shard is not None and ctx.query_shard.size > 1
             else None
         )
+        # Narrow collective sizing only when draft_narrowing narrows the
+        # decoder's rows or on an idle non-QCP Attention-DP rank (which enters
+        # Step 0 with draft_narrowing=None and must still report global_bs to
+        # match active DP ranks). Active unnarrowed forwards keep their true
+        # input_num_tokens / global_num_tokens.
         sizing = (
             report_collective_sizing(ctx, ctx.bs, ctx.global_bs)
-            if (shard is None or ctx.draft_narrowing is not None)
+            if (
+                ctx.draft_narrowing is not None
+                or (shard is None and ctx.forward_mode.is_idle())
+            )
             else nullcontext()
         )
         with sizing:

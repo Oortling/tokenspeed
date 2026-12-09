@@ -1030,3 +1030,145 @@ def test_nextn_lm_head_and_logits_processor_match_target_across_dp_and_lm_head_t
             assert draft.model.embed_tokens.tp_size == 1
             assert draft.model.embed_tokens.weight is target_embed
             assert draft.lm_head.weight is target.lm_head.weight
+
+
+@pytest.mark.parametrize("owned_path", [True, False])
+def test_decode_topk_fork_records_cross_stream_tensors_only_outside_capture(
+    monkeypatch: pytest.MonkeyPatch,
+    owned_path: bool,
+) -> None:
+    """Cross-stream tensors register with record_stream when eager, skipped on capture."""
+    from tokenspeed.runtime.execution.context import ForwardContext
+    from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+    from tokenspeed.runtime.models import glm5 as glm5_mod
+    from tokenspeed.runtime.models.glm5 import GlmDsaDecodeTopK, GlmDsaIndexerOutput
+
+    aux_stream = object()
+    main_stream = object()
+    recorded: list[tuple[int, object]] = []
+    monkeypatch.setattr(
+        torch.Tensor,
+        "record_stream",
+        lambda self, stream: recorded.append((id(self), stream)),
+    )
+
+    attn = GlmMoeDsaAttention.__new__(GlmMoeDsaAttention)
+    nn.Module.__init__(attn)
+    attn.has_head_tp = False
+    attn.index_topk = 4
+    attn.indexer_logits_dtype = torch.float32
+    attn.owned_decode_topk = owned_path
+    attn.skip_indexer_topk = False
+    attn.is_nextn = False
+    attn.num_local_heads = 2
+    attn.v_head_dim = 4
+    attn.kv_lora_rank = 4
+    attn.qk_nope_head_dim = 4
+    attn.qk_rope_head_dim = 2
+    attn.qk_head_dim = 6
+    attn.attn_mqa = SimpleNamespace(layer_id=0)
+
+    class _MockFork:
+        def __init__(self, active: bool) -> None:
+            self._active = active
+            self.aux_stream = aux_stream
+            self._current = main_stream
+
+        @contextmanager
+        def branch_after_main(self):
+            yield
+
+        def join(self):
+            pass
+
+    attn.decode_topk_fork = _MockFork(active=True)
+
+    # Check _should_record_fork_streams gating on capturing/active/is_cuda.
+    fake_cuda = SimpleNamespace(is_cuda=True, device=torch.device("cpu"))
+    monkeypatch.setattr(glm5_mod, "is_current_stream_capturing", lambda _d: False)
+    assert attn._should_record_fork_streams(fake_cuda) is True
+    monkeypatch.setattr(glm5_mod, "is_current_stream_capturing", lambda _d: True)
+    assert attn._should_record_fork_streams(fake_cuda) is False
+    monkeypatch.setattr(glm5_mod, "is_current_stream_capturing", lambda _d: False)
+    assert attn._should_record_fork_streams(torch.zeros(1)) is False
+    attn.decode_topk_fork._active = False
+    assert attn._should_record_fork_streams(fake_cuda) is False
+    attn.decode_topk_fork._active = True
+
+    idx_q = torch.zeros((1, 2, 4), dtype=torch.bfloat16)
+    idx_k = torch.zeros((1, 4), dtype=torch.bfloat16)
+    idx_w = torch.zeros((1, 2), dtype=torch.float32)
+
+    class _MockIndexer:
+        weights_softmax_scale = 1.0
+
+        def __call__(self, h, qn, pos):
+            del h, qn, pos
+            return GlmDsaIndexerOutput(query=idx_q, key=idx_k, weights=idx_w)
+
+    q_proj_out = torch.zeros((1, 12), dtype=torch.bfloat16)
+    decode_q_out = torch.zeros((1, 2, 6), dtype=torch.bfloat16)
+    rider_out = torch.zeros((1, 24), dtype=torch.uint8)
+    topk_idx_out = torch.zeros((1, 4), dtype=torch.int32)
+    topk_lens_out = torch.ones((1,), dtype=torch.int32)
+
+    placement = object() if owned_path else None
+    attn.indexer = _MockIndexer()
+    attn.q_b_proj = lambda _qn: (q_proj_out, None)
+    attn.forward_absorb_qkv_proj = lambda *a, **kw: decode_q_out
+    attn.forward_absorb_attn_v_proj = lambda *a, **kw: None
+    attn._compute_decode_topk_indices = lambda *a, **kw: GlmDsaDecodeTopK(
+        topk_indices=topk_idx_out,
+        topk_lens=topk_lens_out,
+        dcp_index=None,
+        owned_placement=placement,
+    )
+    monkeypatch.setattr(
+        glm5_mod, "resolve_write_slots", lambda locs, _p, _s: (locs, None)
+    )
+
+    locs = torch.tensor([0], dtype=torch.int64)
+    backend = SimpleNamespace(
+        sparse_topk=SparseTopKShare(),
+        forward_decode_metadata=None,
+        cache_placement=lambda _layer: placement,
+        takes_owned_decode_topk=lambda _layer: owned_path,
+        dcp_decode_query_rider=lambda _layer, _q: rider_out if owned_path else None,
+        write_locations=lambda _layer, _mode: locs,
+    )
+    pool = SimpleNamespace(set_index_k_buffer=lambda *a, **kw: None)
+    ctx = ForwardContext(
+        attn_backend=backend,
+        token_to_kv_pool=pool,
+        bs=1,
+        num_extends=0,
+        input_num_tokens=1,
+        forward_mode=ForwardMode.DECODE,
+        output_layout=None,
+    )
+    comm = SimpleNamespace(pre_attn_comm=lambda x, _ctx: x)
+    positions = torch.tensor([0], dtype=torch.long)
+    hidden = torch.zeros((1, 8), dtype=torch.bfloat16)
+    q_norm = torch.zeros((1, 4), dtype=torch.bfloat16)
+    latent = torch.zeros((1, 6), dtype=torch.bfloat16)
+
+    # Eager (non-capturing): all cross-stream tensors recorded on the peer stream.
+    monkeypatch.setattr(attn, "_should_record_fork_streams", lambda _t: True)
+    attn.forward_dsa_core(positions, hidden, q_norm, latent, ctx, comm)
+    if owned_path:
+        for t in (q_proj_out, q_norm, latent, positions, locs):
+            assert (id(t), aux_stream) in recorded
+        for t in (decode_q_out, rider_out):
+            assert (id(t), main_stream) in recorded
+    else:
+        for t in (idx_q, idx_w):
+            assert (id(t), aux_stream) in recorded
+        for t in (topk_idx_out, topk_lens_out):
+            assert (id(t), main_stream) in recorded
+
+    # Capturing: zero record_stream calls.
+    recorded.clear()
+    monkeypatch.setattr(attn, "_should_record_fork_streams", lambda _t: False)
+    backend.sparse_topk = SparseTopKShare()
+    attn.forward_dsa_core(positions, hidden, q_norm, latent, ctx, comm)
+    assert recorded == []

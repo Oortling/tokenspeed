@@ -124,6 +124,7 @@ from tokenspeed.runtime.models.deepseek_v3 import (
 )
 from tokenspeed.runtime.utils import add_prefix, set_weight_attrs
 from tokenspeed.runtime.utils.cuda_stream import StreamFork
+from tokenspeed.runtime.utils.device_stream import is_current_stream_capturing
 from tokenspeed.runtime.utils.env import global_server_args_dict
 
 _INDEXER_PREFILL_MAX_LOGITS_MB_ARG = "deepseek_v4_indexer_prefill_max_logits_mb"
@@ -134,6 +135,15 @@ _PREFILL_TOPK_TP_SPLIT_MIN_ROWS = 384
 _PREFILL_TOPK_ROW_ALIGN = 16
 # Below this many rows every rank merges every KVP prefill row: the row-owner merge's two extra collectives cost more.
 _KVP_PREFILL_ROW_OWNER_MIN_ROWS = 1024
+
+
+def _record_stream_tensors(stream: Any | None, *tensors: Any) -> None:
+    """Register cross-stream tensor usage with the device caching allocator."""
+    if stream is None:
+        return
+    for tensor in tensors:
+        if isinstance(tensor, torch.Tensor):
+            tensor.record_stream(stream)
 
 
 def _int32_to_device(
@@ -666,6 +676,13 @@ class GlmDsaSparseAttentionMixin:
                 "GLM DSA sparse decode supports 1-8 query tokens per request, "
                 f"got {q_len_per_req}."
             )
+
+    def _should_record_fork_streams(self, tensor: torch.Tensor) -> bool:
+        return (
+            self.decode_topk_fork._active
+            and tensor.is_cuda
+            and not is_current_stream_capturing(tensor.device)
+        )
 
     def _compute_decode_topk_indices(
         self,
@@ -1908,6 +1925,9 @@ class GlmDsaSparseAttentionMixin:
                 "attention head TP does not support mixed prefill+decode forwards"
             )
         q = decode_query = query_rider = gathered_query = folded_prologue = None
+        record_fork_streams = self._should_record_fork_streams(q_norm)
+        aux_stream = self.decode_topk_fork.aux_stream if record_fork_streams else None
+        main_stream = self.decode_topk_fork._current if record_fork_streams else None
         if (
             not exchanges
             and should_compute_indexer
@@ -1923,6 +1943,9 @@ class GlmDsaSparseAttentionMixin:
                 q = self.q_b_proj(q_norm)[0]
             # Absorbed on the fork's stream, beside the indexer on main.
             with self.decode_topk_fork.branch_after_main():
+                _record_stream_tensors(
+                    aux_stream, q, q_norm, latent_cache, positions, decode_locs
+                )
                 gathered = self.dcp_gathered_decode_query(
                     None if q is None else q[decode_start:decode_end],
                     latent_cache[decode_start:decode_end],
@@ -1945,6 +1968,9 @@ class GlmDsaSparseAttentionMixin:
                     query_rider = backend.dcp_decode_query_rider(
                         self.attn_mqa, decode_query
                     )
+            _record_stream_tensors(
+                main_stream, decode_query, gathered_query, query_rider
+            )
         if should_compute_indexer and (num_attn_tokens > 0 or shard is not None):
             if index_key_weights is None:
                 hidden_states = comm_manager.pre_attn_comm(hidden_states, ctx)
@@ -2074,8 +2100,19 @@ class GlmDsaSparseAttentionMixin:
                 if decode_query is None:
                     # After the index-K write; joined before attention reads it.
                     with self.decode_topk_fork.branch_after_main():
+                        _record_stream_tensors(
+                            aux_stream,
+                            indexer_output.query,
+                            indexer_output.weights,
+                            *(indexer_output.quantized_query or ()),
+                            *(indexer_output.packed_query or ()),
+                        )
                         decode_topk = self._compute_decode_topk_indices(
                             indexer_output, ctx, query_rider=None, rider_ready=None
+                        )
+                    if decode_topk is not None:
+                        _record_stream_tensors(
+                            main_stream, decode_topk.topk_indices, decode_topk.topk_lens
                         )
                 else:
                     # Beside the absorption; a rider joins it after scoring.

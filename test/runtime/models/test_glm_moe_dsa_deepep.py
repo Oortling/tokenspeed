@@ -1097,6 +1097,232 @@ def test_glm_heterogeneous_ignored_layer_keeps_boundary_fusion_consistent(
     assert layer4.comm_manager.should_fuse(16) is False
 
 
+def test_glm_moe_deepep_fails_fast_on_target_mismatch_and_warns_on_allowed_opt_out(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog,
+) -> None:
+    """Target DeepEP misconfigs fail fast; ignored target layers & NextN opt out with warning."""
+    import logging
+
+    from tokenspeed.runtime.models import glm5 as glm5_mod
+
+    _patch_glm_moe_stubs(monkeypatch)
+    monkeypatch.setattr(glm5_mod, "_WARNED_DEEPEP_OPT_OUT", set())
+    cfg = _tiny_glm_config()
+    mapping = Mapping(
+        rank=0,
+        world_size=8,
+        attn_tp_size=8,
+        dense_tp_size=8,
+        moe_tp_size=1,
+        moe_ep_size=8,
+        nprocs_per_node=8,
+    )
+    fp8_block = _FakeFp8BlockQuantConfig(weight_block_size=[128, 128])
+    fp8_per_tensor = _FakeFp8BlockQuantConfig(weight_block_size=None)
+    fp8_ignored = _FakeFp8BlockQuantConfig(
+        weight_block_size=[128, 128], ignored_layers=["model.layers.3.mlp"]
+    )
+
+    # 1. Target layer with explicit incompatible --moe-backend fails fast.
+    _set_moe_globals(
+        monkeypatch,
+        all2all=All2AllBackend.DEEPEP,
+        moe=MoeBackend.FLASHINFER_CUTLASS,
+    )
+    with pytest.raises(ValueError, match="requires --moe-backend deep_gemm or auto"):
+        GlmMoeDsaMoE(
+            cfg,
+            mapping,
+            quant_config=fp8_block,
+            layer_index=3,
+            prefix="model.layers.3.mlp",
+        )
+
+    # 2. Target layer with non-block-FP8 (BF16 or per-tensor FP8) fails fast.
+    _set_moe_globals(
+        monkeypatch, all2all=All2AllBackend.DEEPEP, moe=MoeBackend.DEEP_GEMM
+    )
+    with pytest.raises(ValueError, match="requires 128x128 block-scale FP8"):
+        GlmMoeDsaMoE(
+            cfg, mapping, quant_config=None, layer_index=3, prefix="model.layers.3.mlp"
+        )
+    with pytest.raises(ValueError, match="requires 128x128 block-scale FP8"):
+        GlmMoeDsaMoE(
+            cfg,
+            mapping,
+            quant_config=fp8_per_tensor,
+            layer_index=3,
+            prefix="model.layers.3.mlp",
+        )
+
+    # 3. Target layer in ignored_layers opts out cleanly with a one-time warning.
+    with caplog.at_level(logging.WARNING, logger="tokenspeed.runtime.models.glm5"):
+        ignored = GlmMoeDsaMoE(
+            cfg,
+            mapping,
+            quant_config=fp8_ignored,
+            layer_index=3,
+            prefix="model.layers.3.mlp",
+        )
+        assert ignored.use_deepep is False
+        assert ignored.experts.a2a_backend == "none"
+        # Calling again should not emit a duplicate warning.
+        GlmMoeDsaMoE(
+            cfg,
+            mapping,
+            quant_config=fp8_ignored,
+            layer_index=3,
+            prefix="model.layers.3.mlp",
+        )
+        # NextN draft opt-out emits one warning under its own key.
+        draft = GlmMoeDsaMoE(
+            cfg,
+            mapping,
+            quant_config=None,
+            layer_index=0,
+            prefix="model.layers.78.mlp",
+            is_nextn=True,
+        )
+        assert draft.use_deepep is False
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert sum("ignored_layers" in m for m in warnings) == 1
+    assert sum("NextN draft MoE" in m for m in warnings) == 1
+
+
+def test_deepep_opt_out_relaxes_deep_gemm_moe_backend_to_auto(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """DeepEP opt-out layers relax FP8-only deep_gemm to auto so unquantized
+    NextN and ignored_layers plan cleanly, while explicit non-DeepEP draft
+    backends (e.g. triton) stay preserved."""
+    from tokenspeed.runtime.layers.moe import expert as moe_expert_mod
+    from tokenspeed.runtime.layers.moe.utils import All2AllBackend, MoeBackend
+
+    mapping = Mapping(
+        rank=0,
+        world_size=8,
+        attn_tp_size=8,
+        dense_tp_size=8,
+        moe_tp_size=1,
+        moe_ep_size=8,
+        nprocs_per_node=8,
+    )
+    captured_kwargs: list[dict] = []
+
+    class _StubExperts(nn.Module):
+        topk_output_format = None
+        supports_all_to_all_ep = True
+        plan = {"apply_kernel_name": "stub"}
+
+        def __init__(self, *args, **kwargs):
+            super().__init__()
+            captured_kwargs.append(kwargs)
+
+    monkeypatch.setattr(glm5, "MoELayer", _StubExperts)
+    monkeypatch.setattr(glm5, "TopK", lambda *a, **kw: nn.Module())
+    monkeypatch.setattr(glm5, "DeepseekV3MLP", lambda *a, **kw: nn.Module())
+    monkeypatch.setattr(glm5, "get_all2all_backend", lambda: All2AllBackend.DEEPEP)
+    monkeypatch.setattr(glm5, "get_moe_backend", lambda: MoeBackend.DEEP_GEMM)
+
+    cfg = _tiny_glm_config(n_routed_experts=16, num_experts_per_tok=4)
+    # 1. BF16 NextN draft opts out under --all2all-backend deepep --moe-backend deep_gemm.
+    draft_moe = GlmMoeDsaMoE(
+        config=cfg,
+        mapping=mapping,
+        quant_config=None,
+        layer_index=0,
+        prefix="model.layers.78.mlp",
+        is_nextn=True,
+    )
+    assert draft_moe.use_deepep is False
+    assert captured_kwargs[-1]["a2a_backend"] == "none"
+    assert captured_kwargs[-1]["moe_backend"] == "auto"
+
+    # 2. Target layer excluded by quantization ignored_layers also relaxes deep_gemm -> auto.
+    ignored_qcfg = SimpleNamespace(
+        ignored_layers=["model.layers.3.mlp"],
+        exclude_modules=None,
+        get_moe_quant_config=lambda _prefix: None,
+    )
+    target_ignored = GlmMoeDsaMoE(
+        config=cfg,
+        mapping=mapping,
+        quant_config=ignored_qcfg,
+        layer_index=3,
+        prefix="model.layers.3.mlp",
+        is_nextn=False,
+    )
+    assert target_ignored.use_deepep is False
+    assert captured_kwargs[-1]["a2a_backend"] == "none"
+    assert captured_kwargs[-1]["moe_backend"] == "auto"
+
+    # 3. Explicit --draft-moe-backend triton is preserved (moe_backend=None uses global triton).
+    monkeypatch.setattr(glm5, "get_moe_backend", lambda: MoeBackend.TRITON)
+    draft_triton = GlmMoeDsaMoE(
+        config=cfg,
+        mapping=mapping,
+        quant_config=None,
+        layer_index=0,
+        prefix="model.layers.78.mlp",
+        is_nextn=True,
+    )
+    assert draft_triton.use_deepep is False
+    assert captured_kwargs[-1]["a2a_backend"] == "none"
+    assert captured_kwargs[-1]["moe_backend"] is None
+
+    # 4. Real MoELayer.__init__ forwards moe_backend="auto" -> solution=None
+    # even when global --moe-backend is deep_gemm.
+    planned_solutions: list[str | None] = []
+
+    def fake_plan(*args, **kwargs):
+        planned_solutions.append(kwargs.get("solution"))
+        return {
+            "solution": "triton",
+            "support_routing": False,
+            "supports_precomputed_topk": True,
+            "topk_weights_dtype": torch.float32,
+            "supports_deferred_finalize": False,
+            "deferred_finalize_is_slot_sum": False,
+            "deferred_output_is_token_order": False,
+            "supports_deferred_out": False,
+            "supports_prequantized_input": False,
+            "sorted_route_rows": frozenset(),
+            "sorted_route_block_size": None,
+            "supports_all_to_all_ep": False,
+            "supports_peer_weights": False,
+            "apply_kernel_name": "triton_unquant",
+        }
+
+    monkeypatch.setattr(
+        moe_expert_mod, "get_all2all_backend", lambda: All2AllBackend.DEEPEP
+    )
+    monkeypatch.setattr(moe_expert_mod, "get_moe_backend", lambda: MoeBackend.DEEP_GEMM)
+    monkeypatch.setattr(moe_expert_mod, "kernel_moe_plan", fake_plan)
+    monkeypatch.setattr(moe_expert_mod, "create_layer_weights", lambda *a, **kw: None)
+    monkeypatch.setitem(global_server_args_dict, "ep_num_redundant_experts", 0)
+    monkeypatch.setitem(global_server_args_dict, "moe_combine_order", "rank")
+    monkeypatch.setitem(global_server_args_dict, "moe_cutlass_fused_finalize", False)
+
+    moe_expert_mod.MoELayer(
+        top_k=4,
+        num_experts=16,
+        hidden_size=32,
+        intermediate_size=32,
+        quant_config=None,
+        layer_index=0,
+        prefix="model.layers.78.mlp",
+        tp_rank=0,
+        tp_size=1,
+        ep_rank=0,
+        ep_size=8,
+        a2a_backend="none",
+        moe_backend="auto",
+        input_dtype=torch.bfloat16,
+    )
+    assert planned_solutions == [None]
+
+
 def test_flashinfer_cutlass_sm90_moe_backend_wiring_and_bitwise_rejection(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

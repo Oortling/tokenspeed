@@ -22,6 +22,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from typing import Any
@@ -101,7 +102,11 @@ from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfi
 from tokenspeed.runtime.layers.quantization.mxfp4 import (
     preprocess_mxfp4_checkpoint_weights,
 )
-from tokenspeed.runtime.layers.quantization.utils import block_dequant
+from tokenspeed.runtime.layers.quantization.utils import (
+    block_dequant,
+    should_exclude_quant_module,
+    should_ignore_quant_layer,
+)
 from tokenspeed.runtime.layers.rotary_embedding import get_rope
 from tokenspeed.runtime.layers.utils import get_layer_id
 from tokenspeed.runtime.layers.vocab_parallel_embedding import VocabParallelEmbedding
@@ -122,6 +127,8 @@ from tokenspeed.runtime.utils.cuda_stream import StreamFork
 from tokenspeed.runtime.utils.env import global_server_args_dict
 
 _INDEXER_PREFILL_MAX_LOGITS_MB_ARG = "deepseek_v4_indexer_prefill_max_logits_mb"
+logger = logging.getLogger(__name__)
+_WARNED_DEEPEP_OPT_OUT: set[str] = set()
 # Fewer rows: the all-gather costs more than split scoring saves (TP8 50K, MI350X).
 _PREFILL_TOPK_TP_SPLIT_MIN_ROWS = 384
 _PREFILL_TOPK_ROW_ALIGN = 16
@@ -2652,6 +2659,25 @@ def _glm_moe_uses_deepep(
     return weight_block_size is not None and tuple(weight_block_size) == (128, 128)
 
 
+def _is_layer_quant_ignored(
+    quant_config: QuantizationConfig | None,
+    prefix: str,
+) -> bool:
+    if quant_config is None:
+        return False
+    return should_ignore_quant_layer(
+        prefix, getattr(quant_config, "ignored_layers", None)
+    ) or should_exclude_quant_module(
+        f"{prefix}.experts", getattr(quant_config, "exclude_modules", None)
+    )
+
+
+def _warn_deepep_opt_out_once(key: str, message: str) -> None:
+    if key not in _WARNED_DEEPEP_OPT_OUT:
+        _WARNED_DEEPEP_OPT_OUT.add(key)
+        logger.warning(message)
+
+
 class GlmMoeDsaMoE(DeepseekV3MoE):
     """GLM-MoE-DSA MoE block with optional DeepEP all-to-all EP dispatch.
 
@@ -2669,6 +2695,7 @@ class GlmMoeDsaMoE(DeepseekV3MoE):
         layer_index: int = -1,
         prefix: str = "",
         alt_stream: torch.cuda.Stream | None = None,
+        is_nextn: bool = False,
     ) -> None:
         if mapping.moe.ep_size > config.n_routed_experts:
             raise ValueError(
@@ -2682,6 +2709,34 @@ class GlmMoeDsaMoE(DeepseekV3MoE):
 
         self.mapping = mapping
         self.use_deepep = _glm_moe_uses_deepep(quant_config, prefix)
+        if get_all2all_backend().is_deepep() and not self.use_deepep:
+            moe_backend = get_moe_backend()
+            if not is_nextn:
+                if not (moe_backend.is_deep_gemm() or moe_backend.is_auto()):
+                    raise ValueError(
+                        "GlmMoeDsa with --all2all-backend deepep requires "
+                        "--moe-backend deep_gemm or auto; got "
+                        f"--moe-backend {moe_backend.value}."
+                    )
+                if not _is_layer_quant_ignored(quant_config, prefix):
+                    weight_dtype = moe_expert_weight_dtype(quant_config, prefix)
+                    raise ValueError(
+                        "GlmMoeDsa with --all2all-backend deepep requires 128x128 "
+                        f"block-scale FP8 routed experts; layer {prefix!r} has "
+                        f"weight_dtype={weight_dtype!r}."
+                    )
+                _warn_deepep_opt_out_once(
+                    "ignored_layer",
+                    "GlmMoeDsa MoE layer(s) excluded by quantization ignored_layers/"
+                    f"exclude_modules (first: {prefix!r}) opt out of DeepEP and use "
+                    "host-reduced EP.",
+                )
+            else:
+                _warn_deepep_opt_out_once(
+                    "nextn",
+                    f"GlmMoeDsa NextN draft MoE ({prefix!r}) opts out of DeepEP "
+                    f"(moe_backend={moe_backend.value}) and uses host-reduced EP.",
+                )
         if self.use_deepep and (mapping.moe.tp_size != 1 or mapping.moe.ep_size <= 1):
             raise ValueError(
                 "GlmMoeDsa DeepEP requires MoE TP=1 and EP>1; got "
@@ -2913,6 +2968,7 @@ class GlmMoeDsaDecoderLayer(DeepseekV3DecoderLayer):
                 layer_index=self.layer_id,
                 prefix=add_prefix("mlp", prefix),
                 alt_stream=self.alt_stream,
+                is_nextn=self.is_nextn,
             )
         return super().resolve_mlp(prefix)
 

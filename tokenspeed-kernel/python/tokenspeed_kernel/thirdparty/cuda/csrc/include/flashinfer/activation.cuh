@@ -70,8 +70,8 @@ __global__ void act_and_mul_kernel(T* __restrict__ out, const T* __restrict__ in
 
 template <uint32_t VEC_SIZE, typename T>
 __device__ __forceinline__ vec_t<__nv_fp8_e4m3, VEC_SIZE> block_quant_fp8(
-    vec_t<T, VEC_SIZE> input, float* scale_out, int32_t scale_stride_expert,
-    int32_t scale_stride_col, int32_t expert_id, int32_t token_id, int32_t access_id_in_token) {
+    vec_t<T, VEC_SIZE> input, float* scale_out, int64_t scale_stride_expert,
+    int64_t scale_stride_col, int64_t expert_id, int64_t token_id, int32_t access_id_in_token) {
   namespace cg = cooperative_groups;
   float _absmax = 1e-10f;
   vec_t<__nv_fp8_e4m3, VEC_SIZE> quanted_out;
@@ -88,7 +88,7 @@ __device__ __forceinline__ vec_t<__nv_fp8_e4m3, VEC_SIZE> block_quant_fp8(
 
   // directly write scale to scale_out
   if (tile_16.thread_rank() == 0) {
-    int32_t col_idx = int32_t(access_id_in_token / 16);
+    int64_t col_idx = static_cast<int64_t>(access_id_in_token / 16);
     // For Column-Major Tensor.
     // scale_stride_expert = scale.stride(0) when grouped gemm, 0 when dense gemm
     // scale_stride_col = scale.stride(-1)
@@ -112,7 +112,7 @@ template <typename T, float (*Activation)(const float&)>
 __global__ void act_and_mul_post_block_quant_128_kernel(__nv_fp8_e4m3* __restrict__ out,
                                                         float* __restrict__ scale_out,
                                                         T* __restrict__ input,
-                                                        const int scale_stride, const int d) {
+                                                        const int64_t scale_stride, const int d) {
   constexpr uint32_t vec_size = 16 / sizeof(T);
   static_assert(sizeof(T) == 2);
   const int64_t token_idx = blockIdx.x;
@@ -145,8 +145,8 @@ __global__ void act_and_mul_post_block_quant_128_kernel(__nv_fp8_e4m3* __restric
 template <typename T, float (*Activation)(const float&)>
 __global__ void act_and_mul_post_block_quant_128_kernel_ep(
     __nv_fp8_e4m3* __restrict__ out, float* __restrict__ scale_out, T* __restrict__ input,
-    int32_t* __restrict__ num_tokens, int gate_up_stride_0, int out_stride_0,
-    int scale_stride_expert, int scale_stride_col, const int d, const int num_experts) {
+    int32_t* __restrict__ num_tokens, int64_t gate_up_stride_0, int64_t out_stride_0,
+    int64_t scale_stride_expert, int64_t scale_stride_col, const int d, const int num_experts) {
 #if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
   asm volatile("griddepcontrol.wait;");
 #endif
@@ -156,23 +156,27 @@ __global__ void act_and_mul_post_block_quant_128_kernel_ep(
   const int32_t expert_idx = blockIdx.x;
   const int32_t access_id_in_token = threadIdx.x;
   const int32_t access_stride_in_token = blockDim.x;
-  // relates to expected_m
-  const int32_t token_idx = blockIdx.y;
-  int32_t num_tokens_cur_expert = num_tokens[expert_idx];
+  if (expert_idx < num_experts) {
+    const int32_t num_tokens_cur_expert = num_tokens[expert_idx];
+    const int64_t expert_in_base = static_cast<int64_t>(expert_idx) * gate_up_stride_0;
+    const int64_t expert_out_base = static_cast<int64_t>(expert_idx) * out_stride_0;
+    const int64_t row_in_stride = static_cast<int64_t>(2) * d;
+    const int64_t row_out_stride = static_cast<int64_t>(d);
 
-  for (int32_t t_idx = token_idx; t_idx < num_tokens_cur_expert; t_idx += blockDim.y) {
-    const T* gate_up_ptr = input + expert_idx * gate_up_stride_0 + t_idx * 2 * d;
-    for (uint32_t idx = access_id_in_token; idx < d / vec_size; idx += access_stride_in_token) {
-      vec_t<float, vec_size> gate_vec, up_vec, out_vec;
-      gate_vec.cast_load(gate_up_ptr + idx * vec_size);
-      up_vec.cast_load(gate_up_ptr + d + idx * vec_size);
+    for (int64_t t_idx = blockIdx.y; t_idx < num_tokens_cur_expert; t_idx += gridDim.y) {
+      const T* gate_up_ptr = input + expert_in_base + t_idx * row_in_stride;
+      for (uint32_t idx = access_id_in_token; idx < d / vec_size; idx += access_stride_in_token) {
+        vec_t<float, vec_size> gate_vec, up_vec, out_vec;
+        gate_vec.cast_load(gate_up_ptr + idx * vec_size);
+        up_vec.cast_load(gate_up_ptr + d + idx * vec_size);
 #pragma unroll
-      for (uint32_t j = 0; j < vec_size; ++j) {
-        out_vec[j] = Activation(gate_vec[j]) * up_vec[j];
+        for (uint32_t j = 0; j < vec_size; ++j) {
+          out_vec[j] = Activation(gate_vec[j]) * up_vec[j];
+        }
+        vec_t<__nv_fp8_e4m3, vec_size> quanted_vec = block_quant_fp8<vec_size>(
+            out_vec, scale_out, scale_stride_expert, scale_stride_col, expert_idx, t_idx, idx);
+        quanted_vec.store(out + expert_out_base + t_idx * row_out_stride + idx * vec_size);
       }
-      vec_t<__nv_fp8_e4m3, vec_size> quanted_vec = block_quant_fp8<vec_size>(
-          out_vec, scale_out, scale_stride_expert, scale_stride_col, expert_idx, t_idx, idx);
-      quanted_vec.store(out + expert_idx * out_stride_0 + t_idx * d + idx * vec_size);
     }
   }
 #if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))

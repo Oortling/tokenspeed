@@ -2687,9 +2687,6 @@ def _glm_moe_uses_deepep(
     - On SM90 (Hopper), ``normal`` (prefill/extend) mode keeps native
       FP32 block scales losslessly, whereas SM100 (Blackwell) requantizes
       block-FP8 scales to UE8M0 via ``deep_gemm_requires_ue8m0()``.
-    - The pre-existing FlashInfer ``low_latency`` activation kernel stride
-      caveat (``activation.cuh:163``) applies to SM90 ``low_latency`` decode
-      only and does not affect ``normal``-mode prefill.
     """
     if not get_all2all_backend().is_deepep():
         return False

@@ -33,20 +33,24 @@ __device__ __forceinline__ float silu(const float& val) {
 }
 
 void silu_and_mul_fused_block_quant(TensorView out, TensorView scale_out, TensorView input, bool enable_pdl) {
-  int d = input.size(input.ndim() -1) / 2;
-  int64_t num_tokens = input.numel() / input.size(input.ndim() -1);
-  dim3 grid(num_tokens);
+  int d = input.size(input.ndim() - 1) / 2;
+  int64_t num_tokens = input.numel() / input.size(input.ndim() - 1);
+  if (num_tokens == 0) {
+    return;
+  }
+  dim3 grid(static_cast<uint32_t>(num_tokens));
 
   cudaSetDevice(out.device().device_id);
   const cudaStream_t stream = get_stream(out.device());
   DISPATCH_DLPACK_DTYPE_TO_CTYPE_FP16(input.dtype(), c_type, [&] {
     uint32_t vec_size = 16 / sizeof(c_type);
-    TVM_FFI_ICHECK(d % vec_size == 0);
-    // Check Column Major
-    TVM_FFI_ICHECK(scale_out.stride(1) > scale_out.stride(0));
-    int32_t scale_stride = int32_t(scale_out.stride(1));
+    TVM_FFI_ICHECK(d % 128 == 0 && d % vec_size == 0);
+    // Check Column Major ([M, d/128] with token dim contiguous)
+    TVM_FFI_ICHECK((scale_out.size(0) <= 1 || scale_out.stride(0) == 1) &&
+                   (scale_out.size(1) <= 1 || scale_out.stride(1) >= scale_out.size(0)));
+    int64_t scale_stride = scale_out.stride(1);
     cudaLaunchConfig_t config;
-    config.gridDim = num_tokens;
+    config.gridDim = grid;
     config.blockDim = std::min(d / vec_size, 1024U);
     config.dynamicSmemBytes = 0;
     config.stream = stream;

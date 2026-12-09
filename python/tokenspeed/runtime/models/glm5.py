@@ -48,6 +48,7 @@ from tokenspeed_kernel.ops.embedding import FusedMLASetKVBufferArg
 from tokenspeed_kernel.ops.embedding.triton import mla_rope_set_kv_buffer_args
 from tokenspeed_kernel.ops.metadata import expand_k_row_requests
 from tokenspeed_kernel.ops.quantization import quantize_fp8
+from tokenspeed_kernel.platform import current_platform
 from torch import nn
 from transformers import PretrainedConfig
 
@@ -1379,6 +1380,15 @@ class GlmDsaSparseAttentionMixin:
             lens.append(selected_lens)
         if len(indices) == 1:
             return indices[0], lens[0]
+        if any(t.dtype != indices[0].dtype for t in indices):
+            # TP-split groups return unsigned int16 (-1 == 0xFFFF) while
+            # unsplit groups return int32; widen int16 unsigned before cat.
+            indices = [
+                torch.where((w := t.to(torch.int32)) == -1, w, w & 0xFFFF)
+                if t.dtype == torch.int16
+                else t
+                for t in indices
+            ]
         return torch.cat(indices), torch.cat(lens)
 
     def _owned_width_dcp_index(
@@ -2163,8 +2173,15 @@ class GlmMoeDsaAttention(GlmDsaSparseAttentionMixin, DeepseekV3AttentionMLA):
             "bfloat16": torch.bfloat16,
         }[global_server_args_dict["indexer_logits_dtype"]]
         self.is_nextn = is_nextn
-        # Every rank selects every prefill row (validated configuration).
-        self.prefill_topk_tp_split = False
+        # The replicated indexer lets ranks split prefill top-k rows and all-gather.
+        self.prefill_topk_tp_split = True
+        # Target KVP decode can select each rank's share as local slots: NextN
+        # computes its own top-k on step 0, and stays global so mixed-batch MTP
+        # compaction never mixes global prefill slots with local decode slots.
+        # Invariant: every "full" producer layer and the "shared" consumer layers
+        # that reuse its sparse_topk.decode must share the same CachePlacement
+        # and KV-offload policy.
+        self.owned_decode_topk = not is_nextn
         # NextN may reuse the prior draft's top-k; shared layers lack indexer weights.
         self.skip_indexer_topk = (
             True if is_nextn else _glm_dsa_skip_indexer_topk(config, layer_id)
@@ -2186,7 +2203,13 @@ class GlmMoeDsaAttention(GlmDsaSparseAttentionMixin, DeepseekV3AttentionMLA):
         self._decode_topk_indices_buffer: torch.Tensor | None = None
         self._decode_topk_lens_buffer: torch.Tensor | None = None
         self._retired_decode_workspaces: list[torch.Tensor] = []
-        self.decode_topk_fork = StreamFork(None)
+        # NVIDIA only: on AMD the forked round was not bit-identical to one stream.
+        # Shared non-NextN layers have no indexer and never fork.
+        self.decode_topk_fork = StreamFork(
+            alt_stream
+            if current_platform().is_nvidia and self.indexer is not None
+            else None
+        )
 
     @break_point
     def forward(
@@ -2228,9 +2251,18 @@ class GlmMoeDsaAttention(GlmDsaSparseAttentionMixin, DeepseekV3AttentionMLA):
         if q_a.size(0) > 0:
             self.fused_qk_layernorm(input_q_a=q_a, input_kv_a=kv_a, output_q_a=q_norm)
 
-        attn_output = self.forward_dsa_core(
-            positions, hidden_states, q_norm, latent_cache, ctx, comm_manager
+        fork_decode_topk = (
+            ctx.num_extends == 0
+            and ctx.bs > 0
+            and (
+                not self.skip_indexer_topk
+                or (self.is_nextn and ctx.attn_backend.sparse_topk.decode is None)
+            )
         )
+        with self.decode_topk_fork.scope(enable=fork_decode_topk):
+            attn_output = self.forward_dsa_core(
+                positions, hidden_states, q_norm, latent_cache, ctx, comm_manager
+            )
         if ctx.draft_narrowing is not None:
             attn_output = attn_output.index_select(0, ctx.gather_ids)
         output, _ = self.o_proj(attn_output)

@@ -339,6 +339,28 @@ def _model_facts(hf_config) -> dict:
     }
 
 
+def _reported_max_num_seqs(server_args, dp_size: int) -> int:
+    """Engine-wide sequence admission window advertised to the frontend.
+
+    On a disaggregated decode engine with ``disaggregation_decode_extra_slots > 0``,
+    each attention-DP rank holds ``max_batch_size + extra_slots`` resident slots
+    (while active decode batches remain bounded by ``max_batch_size``). Because
+    the frontend splits ``max_num_seqs`` across ``dp_size`` ranks to compute
+    each rank's PD admission window, include those extra resident slots so
+    requests can pipeline into them while decode execution stays bounded.
+    """
+    extra_slots = (
+        getattr(server_args, "disaggregation_decode_extra_slots", None) or 0
+        if getattr(server_args, "disaggregation_mode", None) == "decode"
+        else 0
+    )
+    if extra_slots > 0 and server_args.max_num_seqs > 0:
+        effective_dp = max(dp_size, 1)
+        max_batch_size = server_args.max_num_seqs // effective_dp
+        return (max_batch_size + extra_slots) * effective_dp
+    return server_args.max_num_seqs
+
+
 def engine_ready_response(
     *,
     server_args,
@@ -382,7 +404,7 @@ def engine_ready_response(
         tensor_parallel_size=attn_tp_size,
         decode_context_parallel_size=server_args.kv_parallel_size,
         data_parallel_rank=dp_rank,
-        max_num_seqs=server_args.max_num_seqs,
+        max_num_seqs=_reported_max_num_seqs(server_args, dp_size),
         # chunked_prefill_size=-1 means "disabled"; the wire field is a
         # non-negative integer for the frontend, so clamp to 0 (= no cap).
         max_num_batched_tokens=max(0, server_args.chunked_prefill_size),

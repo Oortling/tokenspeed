@@ -312,6 +312,7 @@ class CommManager:
         post_attn_layernorm: torch.nn.Module | None = None,
         *,
         query_sharded: bool,
+        moe_all_to_all_ep: bool = False,
     ) -> None:
         if query_sharded != mapping.attn.has_qcp:
             raise ValueError(
@@ -339,6 +340,7 @@ class CommManager:
         self.input_layernorm = input_layernorm
         self.post_attn_layernorm = post_attn_layernorm
         self.query_sharded = query_sharded
+        self.moe_all_to_all_ep = moe_all_to_all_ep
         # utils.env imports server_args, which imports this package: resolve
         # the launch options lazily, as the fusion predicates below do.
         from tokenspeed.runtime.utils.env import global_server_args_dict
@@ -738,7 +740,11 @@ class CommManager:
         """
         from tokenspeed.runtime.utils.env import global_server_args_dict
 
-        if self.layer_boundary_norm == "unfused" or self.moe_combine_order == "slot":
+        if (
+            self.layer_boundary_norm == "unfused"
+            or self.moe_combine_order == "slot"
+            or self.moe_all_to_all_ep
+        ):
             return False
         return (
             self.use_all_reduce_norm_fusion()

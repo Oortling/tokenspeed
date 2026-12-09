@@ -241,8 +241,13 @@ class DeepseekV3MLP(GatedMLP):
         is_shared_expert: bool = False,
         *,
         batch_invariant: bool,
+        replicate_weights: bool = False,
     ) -> None:
-        if is_shared_expert:
+        if replicate_weights:
+            tp_rank = 0
+            tp_size = 1
+            tp_group = None
+        elif is_shared_expert:
             tp_rank = mapping.moe.tp_ep_rank
             tp_size = mapping.moe.tp_ep_size
             tp_group = mapping.moe.tp_ep_group

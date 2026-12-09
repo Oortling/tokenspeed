@@ -88,6 +88,15 @@ from tokenspeed.runtime.layers.linear import (
     MergedColumnParallelLinear,
     ReplicatedLinear,
 )
+from tokenspeed.runtime.layers.moe.block import MoEBlock, MoEBlockFusion
+from tokenspeed.runtime.layers.moe.expert import MoELayer, moe_expert_weight_dtype
+from tokenspeed.runtime.layers.moe.topk import TopK
+from tokenspeed.runtime.layers.moe.utils import (
+    RoutingMethodType,
+    get_all2all_backend,
+    get_moe_backend,
+    use_deepep_low_latency,
+)
 from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfig
 from tokenspeed.runtime.layers.quantization.mxfp4 import (
     preprocess_mxfp4_checkpoint_weights,
@@ -103,11 +112,13 @@ from tokenspeed.runtime.models.deepseek_v3 import (
     DeepseekV3AttentionMLA,
     DeepseekV3DecoderLayer,
     DeepseekV3ForCausalLM,
+    DeepseekV3MLP,
     DeepseekV3Model,
+    DeepseekV3MoE,
+    MoEGate,
 )
 from tokenspeed.runtime.utils import add_prefix, set_weight_attrs
 from tokenspeed.runtime.utils.cuda_stream import StreamFork
-from tokenspeed.runtime.utils.device_stream import is_current_stream_capturing
 from tokenspeed.runtime.utils.env import global_server_args_dict
 
 _INDEXER_PREFILL_MAX_LOGITS_MB_ARG = "deepseek_v4_indexer_prefill_max_logits_mb"
@@ -1562,9 +1573,11 @@ class GlmDsaSparseAttentionMixin:
             # TP-split groups return unsigned int16 (-1 == 0xFFFF) while
             # unsplit groups return int32; widen int16 unsigned before cat.
             indices = [
-                torch.where((w := t.to(torch.int32)) == -1, w, w & 0xFFFF)
-                if t.dtype == torch.int16
-                else t
+                (
+                    torch.where((w := t.to(torch.int32)) == -1, w, w & 0xFFFF)
+                    if t.dtype == torch.int16
+                    else t
+                )
                 for t in indices
             ]
         return torch.cat(indices), torch.cat(lens)
@@ -2605,6 +2618,207 @@ class GlmMoeDsaAttention(GlmDsaSparseAttentionMixin, DeepseekV3AttentionMLA):
         return self.project_output(attn_output, ctx, num_out_rows)
 
 
+def _glm_moe_uses_deepep(
+    quant_config: QuantizationConfig | None,
+    prefix: str,
+) -> bool:
+    """Whether a GLM-MoE-DSA MoE layer should execute via DeepEP all-to-all EP.
+
+    Block-scale FP8 (128x128) routed experts run over DeepGEMM's DeepEP kernel
+    when ``--all2all-backend deepep`` is enabled under ``deep_gemm`` or
+    ``auto``. Unquantized layers (e.g. a BF16 NextN draft) and explicit
+    non-DeepEP backends (e.g. ``--draft-moe-backend triton``) opt out so they
+    take the standard host-reduced MoE path.
+
+    """
+    if not get_all2all_backend().is_deepep():
+        return False
+    moe_backend = get_moe_backend()
+    if not (moe_backend.is_deep_gemm() or moe_backend.is_auto()):
+        return False
+    if moe_expert_weight_dtype(quant_config, prefix) != "fp8":
+        return False
+    moe_quant_config = quant_config.get_moe_quant_config(prefix)
+    weight_block_size = getattr(moe_quant_config, "weight_block_size", None)
+    return weight_block_size is not None and tuple(weight_block_size) == (128, 128)
+
+
+class GlmMoeDsaMoE(DeepseekV3MoE):
+    """GLM-MoE-DSA MoE block with optional DeepEP all-to-all EP dispatch.
+
+    When DeepEP is active, routed experts own token dispatch/combine over the
+    EP group while ``shared_experts`` is replicated across ranks and overlapped
+    inside DeepEP's dispatch window. Parameter names match ``DeepseekV3MoE`` so
+    target and NextN checkpoint loading and weight updates stay unchanged.
+    """
+
+    def __init__(
+        self,
+        config: PretrainedConfig,
+        mapping: Mapping,
+        quant_config: QuantizationConfig | None = None,
+        layer_index: int = -1,
+        prefix: str = "",
+        alt_stream: torch.cuda.Stream | None = None,
+    ) -> None:
+        if mapping.moe.ep_size > config.n_routed_experts:
+            raise ValueError(
+                f"EP size {mapping.moe.ep_size} is greater than the number of experts "
+                f"{config.n_routed_experts}."
+            )
+        if config.hidden_act != "silu":
+            raise ValueError(
+                f"Unsupported activation: {config.hidden_act}. Only silu is supported for now."
+            )
+
+        self.mapping = mapping
+        self.use_deepep = _glm_moe_uses_deepep(quant_config, prefix)
+        if self.use_deepep and (mapping.moe.tp_size != 1 or mapping.moe.ep_size <= 1):
+            raise ValueError(
+                "GlmMoeDsa DeepEP requires MoE TP=1 and EP>1; got "
+                f"moe_tp_size={mapping.moe.tp_size}, ep_size={mapping.moe.ep_size}."
+            )
+
+        gate = MoEGate(config=config, prefix=add_prefix("gate", prefix))
+
+        shared_experts = None
+        if config.n_shared_experts is not None:
+            intermediate_size = config.moe_intermediate_size * config.n_shared_experts
+            shared_experts = DeepseekV3MLP(
+                hidden_size=config.hidden_size,
+                intermediate_size=intermediate_size,
+                hidden_act=config.hidden_act,
+                mapping=mapping,
+                quant_config=quant_config,
+                prefix=add_prefix("shared_experts", prefix),
+                is_shared_expert=True,
+                batch_invariant=False,
+                # DeepEP operates on each rank's disjoint token shard without
+                # a host-side post-MoE reduction, so the shared expert must
+                # keep full weights and produce complete local outputs.
+                replicate_weights=self.use_deepep,
+            )
+
+        deepep_opted_out = get_all2all_backend().is_deepep() and not self.use_deepep
+        a2a_backend: str | None = (
+            "deepep" if self.use_deepep else ("none" if deepep_opted_out else None)
+        )
+        # Layers that opt out of DeepEP (ignored_layers or unquantized NextN)
+        # cannot run on the FP8-only DeepGEMM backend; relax only deep_gemm to
+        # auto so explicit non-DeepEP draft backends (e.g. triton) still apply.
+        moe_backend_override: str | None = (
+            "auto" if deepep_opted_out and get_moe_backend().is_deep_gemm() else None
+        )
+        experts = MoELayer(
+            top_k=config.num_experts_per_tok,
+            num_experts=config.n_routed_experts,
+            hidden_size=config.hidden_size,
+            intermediate_size=config.moe_intermediate_size,
+            quant_config=quant_config,
+            layer_index=layer_index,
+            prefix=prefix,
+            tp_rank=mapping.moe.tp_rank,
+            tp_size=mapping.moe.tp_size,
+            ep_rank=mapping.moe.ep_rank,
+            ep_size=mapping.moe.ep_size,
+            routing_mode=getattr(config, "moe_routing_mode", None),
+            routing_config={
+                "n_group": getattr(config, "n_group", 0),
+                "topk_group": getattr(config, "topk_group", 0),
+                "routed_scaling_factor": getattr(config, "routed_scaling_factor", 1.0),
+                "normalize_topk_weights": config.norm_topk_prob,
+                "correction_bias": gate.e_score_correction_bias,
+                "routing_method_type": RoutingMethodType.DeepSeekV3,
+                "precision_policy": getattr(config, "moe_precision_policy", "default"),
+                "output_scale": getattr(config, "moe_output_scale", 1.0),
+            },
+            a2a_backend=a2a_backend,
+            moe_backend=moe_backend_override,
+        )
+        if self.use_deepep and not experts.supports_all_to_all_ep:
+            raise RuntimeError(
+                "GlmMoeDsa DeepEP selected a MoE plan without all-to-all EP "
+                f"support: {experts.plan.get('apply_kernel_name')!r}"
+            )
+
+        topk = TopK(
+            top_k=config.num_experts_per_tok,
+            renormalize=config.norm_topk_prob,
+            use_grouped_topk=True,
+            num_expert_group=config.n_group,
+            num_fused_shared_experts=0,
+            topk_group=config.topk_group,
+            correction_bias=gate.e_score_correction_bias,
+            routed_scaling_factor=config.routed_scaling_factor,
+            output_format=experts.topk_output_format,
+        )
+        MoEBlock.__init__(
+            self,
+            gate,
+            topk,
+            experts,
+            shared_experts,
+            alt_stream,
+            fusions=() if self.use_deepep else (MoEBlockFusion.FINALIZE_ADD_SHARED,),
+        )
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        num_global_tokens: int,
+        max_num_tokens_per_gpu: int,
+    ) -> torch.Tensor:
+        if self.use_deepep:
+            raise RuntimeError(
+                "GlmMoeDsaMoE with DeepEP requires forward_deepep(..., ctx)"
+            )
+        return super().forward(hidden_states, num_global_tokens, max_num_tokens_per_gpu)
+
+    def forward_deepep(
+        self,
+        hidden_states: torch.Tensor,
+        num_global_tokens: int,
+        max_num_tokens_per_gpu: int,
+        ctx: ForwardContext,
+    ) -> torch.Tensor:
+        """Route local tokens over DeepEP and overlap replicated shared experts."""
+        num_tokens = hidden_states.shape[0]
+        if num_tokens > 0:
+            hidden_states = hidden_states.contiguous()
+            router_logits = self.router_logits(hidden_states)
+            topk_output = self.topk(hidden_states, router_logits)
+        else:
+            router_logits = hidden_states.new_empty(
+                (0, self.experts.num_experts), dtype=torch.float32
+            )
+            topk_output = self.topk.empty_topk_output(
+                hidden_states.device,
+                hidden_states=hidden_states,
+                router_logits=router_logits,
+            )
+
+        shared_output = None
+        overlap_fn = None
+        if self.shared_experts is not None and num_tokens > 0:
+
+            def overlap_fn() -> None:
+                nonlocal shared_output
+                shared_output = self.shared_experts(hidden_states)
+
+        routed_output = self.experts(
+            hidden_states=hidden_states,
+            topk_output=topk_output,
+            num_global_tokens=num_global_tokens,
+            max_num_tokens_per_gpu=max_num_tokens_per_gpu,
+            low_latency=use_deepep_low_latency(ctx, self.mapping.attn.dp_size),
+            overlap_fn=overlap_fn,
+        )
+
+        if shared_output is None:
+            return routed_output
+        return routed_output + shared_output
+
+
 class GlmMoeDsaDecoderLayer(DeepseekV3DecoderLayer):
     def __init__(
         self,
@@ -2633,6 +2847,15 @@ class GlmMoeDsaDecoderLayer(DeepseekV3DecoderLayer):
 
         self.self_attn = self.resolve_attn(prefix)
         self.mlp = self.resolve_mlp(prefix)
+        self._moe_uses_deepep = (
+            isinstance(self.mlp, GlmMoeDsaMoE) and self.mlp.use_deepep
+        )
+        # Keep the fused all-reduce+norm veto uniform across dense and MoE
+        # layers whenever the model's MoE blocks use DeepEP, so the dense->MoE
+        # layer boundary agrees on whether post_mlp_fused deferred an all-reduce
+        # and no subsequent input_reduce_norm / final_norm re-reduces DeepEP's
+        # already-complete output.
+        moe_all_to_all_ep = self._resolve_model_moe_all_to_all_ep(prefix)
 
         self.comm_manager = CommManager(
             mapping=self.mapping,
@@ -2643,7 +2866,27 @@ class GlmMoeDsaDecoderLayer(DeepseekV3DecoderLayer):
             input_layernorm=self.input_layernorm,
             post_attn_layernorm=self.post_attention_layernorm,
             query_sharded=self.mapping.attn.has_qcp,
+            moe_all_to_all_ep=moe_all_to_all_ep,
         )
+
+    def _resolve_model_moe_all_to_all_ep(self, prefix: str) -> bool:
+        if self.is_nextn or self._moe_uses_deepep:
+            return self._moe_uses_deepep
+        if not get_all2all_backend().is_deepep():
+            return False
+        layer_tag = f"layers.{self.layer_id}"
+        for candidate_id in range(self.total_layers):
+            if self._is_moe_layer(candidate_id, False, self.config):
+                moe_layer_prefix = (
+                    prefix.replace(layer_tag, f"layers.{candidate_id}", 1)
+                    if layer_tag in prefix
+                    else prefix
+                )
+                if _glm_moe_uses_deepep(
+                    self.quant_config, add_prefix("mlp", moe_layer_prefix)
+                ):
+                    return True
+        return False
 
     @property
     def attention_cls(self) -> type[nn.Module]:
@@ -2655,6 +2898,59 @@ class GlmMoeDsaDecoderLayer(DeepseekV3DecoderLayer):
 
     def attention_kwargs(self, prefix: str) -> dict:
         return {**super().attention_kwargs(prefix), "is_nextn": self.is_nextn}
+
+    def resolve_mlp(self, prefix: str) -> nn.Module:
+        if self.is_moe_layer:
+            return GlmMoeDsaMoE(
+                config=self.config,
+                mapping=self.mapping,
+                quant_config=self.quant_config,
+                layer_index=self.layer_id,
+                prefix=add_prefix("mlp", prefix),
+                alt_stream=self.alt_stream,
+            )
+        return super().resolve_mlp(prefix)
+
+    def forward_mlp(
+        self,
+        hidden_states: torch.Tensor,
+        residual: torch.Tensor,
+        ctx: ForwardContext,
+        num_global_tokens: int,
+        max_num_tokens_per_gpu: int,
+    ) -> torch.Tensor:
+        if not self._moe_uses_deepep:
+            return super().forward_mlp(
+                hidden_states,
+                residual,
+                ctx,
+                num_global_tokens,
+                max_num_tokens_per_gpu,
+            )
+
+        # Under replicated-row layouts (pure TP/EP, or an unsharded forward on
+        # a QCP model such as warmup or MTP decode steps), every attention-TP
+        # rank holds the same full rows. Slice to disjoint per-rank shares
+        # before DeepEP so tokens are dispatched once rather than tp_size times,
+        # then all-gather the complete per-rank outputs back to full rows.
+        # Under sharded QCP extends, Attention DP, or RSAG (e.g. DP4/TP2/EP8),
+        # each rank already holds disjoint rows and enters DeepEP directly.
+        replicated = (
+            _active_query_shard(ctx) is None
+            and self.mapping.has_attn_tp
+            and self.comm_manager.use_all_reduce(is_moe=True)
+        )
+        if replicated:
+            hidden_states = self.comm_manager.slice_scattered_rows(hidden_states, ctx)
+        hidden_states = self.mlp.forward_deepep(
+            hidden_states,
+            num_global_tokens,
+            max_num_tokens_per_gpu,
+            ctx,
+        )
+        if replicated:
+            hidden_states = self.comm_manager.gather_scattered_rows(hidden_states, ctx)
+        return hidden_states
 
     def narrow_residual(
         self, residual: torch.Tensor, ctx: ForwardContext

@@ -132,6 +132,7 @@ class MoELayer(torch.nn.Module):
         input_dtype: torch.dtype | None = None,
         peer_weights: MoEPeerWeights | None = None,
         a2a_backend: str | None = None,
+        moe_backend: str | None = None,
         # The routed-expert bank layout the selected kernel must read
         # (``moe_plan``'s ``expert_layout``); None leaves it to selection.
         expert_layout: str | None = None,
@@ -262,6 +263,12 @@ class MoELayer(torch.nn.Module):
         if moe_quant_config is not None:
             self.quant_config = moe_quant_config
             self._quant_kind = self.quant_config.moe_weight_dtype(self.prefix)
+
+        # Resolve any per-layer MoE backend override once so ISPP padding,
+        # precision-policy checks, and kernel_moe_plan all agree.
+        self._moe_backend_name: str = (
+            moe_backend if moe_backend is not None else get_moe_backend().value
+        )
 
         fp8_scale_block_shape = None
         internal_activation_dtype = "input"
@@ -401,7 +408,7 @@ class MoELayer(torch.nn.Module):
         self.input_dtype = input_dtype
 
         # Moe Backend plan
-        moe_backend = get_moe_backend().value
+        moe_backend = self._moe_backend_name
         # Preserve the legacy CLI name; weight dtype selects the MegaMoE implementation.
         if moe_backend == "deep_gemm_mega_moe":
             moe_backend = "mega_moe"
@@ -687,7 +694,7 @@ class MoELayer(torch.nn.Module):
             every_backend: Pad whatever ``--moe-backend`` is, for a layout
                 that every kernel needs aligned (FP8 block scales).
         """
-        backend = get_moe_backend().value
+        backend = self._moe_backend_name
         # Only the trtllm kernels run non-gated experts, so ``auto`` selects them.
         trtllm_only = backend == "auto" and not self._spec.gated
         if not every_backend and backend != "flashinfer_trtllm" and not trtllm_only:

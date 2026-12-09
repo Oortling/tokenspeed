@@ -751,7 +751,7 @@ def test_bf16_sparse_decode_and_prefill_cpu_parity_and_edge_cases() -> None:
 
 
 def test_non_pow2_gpu_kernel_launch_contract() -> None:
-    """Verify Triton launch args (chunk_topk, NUM_SPLITS, NUM_SPLITS_PAD) for non-pow2 splits."""
+    """Verify Triton launch args (chunk_topk, runtime num_splits, bucketed NUM_SPLITS_PAD)."""
 
     class _FakeCudaTensor(torch.Tensor):
         @property
@@ -777,10 +777,12 @@ def test_non_pow2_gpu_kernel_launch_contract() -> None:
     dsa_cuda._merge_sparse_splits_kernel = _Recorder(merge_calls)
     try:
         for tokens, topk, num_splits, expected_chunk, expected_pad in (
-            (24, 2048, 3, 768, 4),
-            (12, 2048, 6, 384, 8),
+            (24, 2048, 3, 768, 16),
+            (12, 2048, 6, 384, 16),
             (5, 2048, 11, 256, 16),
-            (16, 2048, 4, 512, 4),
+            (16, 2048, 4, 512, 16),
+            (4, 2048, 16, 128, 16),
+            (2, 2048, 17, 128, 32),
         ):
             split_calls.clear()
             merge_calls.clear()
@@ -801,7 +803,8 @@ def test_non_pow2_gpu_kernel_launch_contract() -> None:
             assert grid == (tokens * num_splits,)
             assert args[6] == topk
             assert args[7] == expected_chunk
-            assert kwargs["NUM_SPLITS"] == num_splits
+            assert args[8] == num_splits
+            assert "NUM_SPLITS" not in kwargs
 
             po = torch.zeros(
                 (tokens * num_splits, 64, 512), dtype=torch.bfloat16
@@ -823,9 +826,10 @@ def test_non_pow2_gpu_kernel_launch_contract() -> None:
                 return_lse=True,
             )
             assert len(merge_calls) == 1
-            m_grid, _, m_kwargs = merge_calls[0]
+            m_grid, m_args, m_kwargs = merge_calls[0]
             assert m_grid == (tokens * 64, 4)
-            assert m_kwargs["NUM_SPLITS"] == num_splits
+            assert m_args[13] == num_splits
+            assert "NUM_SPLITS" not in m_kwargs
             assert m_kwargs["NUM_SPLITS_PAD"] == expected_pad
     finally:
         dsa_cuda._split_mask_sparse_slots_kernel = prev_split
@@ -1157,11 +1161,11 @@ def test_dynamic_head_multiple_3d_fp8_slots_and_non_pow2_dv_block() -> None:
     reason="CUDA GPU required for Triton no-recompile guard",
 )
 def test_sparse_helper_triton_kernels_do_not_recompile_across_runtime_shapes() -> None:
-    """Varying tokens, kv_len, and strides must trigger zero Triton recompiles."""
+    """Varying tokens, kv_len, and batch-derived num_splits trigger zero recompiles."""
     device = torch.device("cuda")
-    topk, heads, d_v, num_splits = 2048, 64, 512, 3
+    topk, heads, d_v = 2048, 64, 512
 
-    def _run_once(tokens: int, kv_len: int) -> None:
+    def _run_once(tokens: int, kv_len: int, num_splits: int) -> None:
         slots = torch.randint(
             -1, kv_len + 2, (tokens, topk), dtype=torch.int32, device=device
         )
@@ -1192,19 +1196,22 @@ def test_sparse_helper_triton_kernels_do_not_recompile_across_runtime_shapes() -
             return_lse=True,
         )
 
-    # Warm once before asserting zero recompilations across div16 / non-div16 / 1.
-    _run_once(tokens=4, kv_len=4096)
+    # Warm once before asserting zero recompilations across num_splits in 2..16
+    # and div16 / non-div16 / 1 runtime counts.
+    _run_once(tokens=4, kv_len=4096, num_splits=2)
     with assert_no_triton_compile(
         dsa_cuda._mask_sparse_slots_and_empty_kernel,
         dsa_cuda._mask_empty_sparse_rows_kernel,
         dsa_cuda._split_mask_sparse_slots_kernel,
         dsa_cuda._merge_sparse_splits_kernel,
     ):
-        for tokens, kv_len in (
-            (1, 1),
-            (3, 64),
-            (7, 1025),
-            (16, 8192),
-            (24, 65537),
+        for tokens, kv_len, num_splits in (
+            (1, 1, 2),
+            (3, 64, 3),
+            (5, 1025, 4),
+            (7, 4097, 6),
+            (12, 8192, 8),
+            (16, 16385, 11),
+            (24, 65537, 16),
         ):
-            _run_once(tokens=tokens, kv_len=kv_len)
+            _run_once(tokens=tokens, kv_len=kv_len, num_splits=num_splits)

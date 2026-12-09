@@ -394,7 +394,7 @@ def _mask_empty_sparse_rows_kernel(
                 )
 
 
-@triton.jit(do_not_specialize=["kv_len", "topk", "chunk_topk"])
+@triton.jit(do_not_specialize=["kv_len", "topk", "chunk_topk", "num_splits"])
 def _split_mask_sparse_slots_kernel(
     slots_in_ptr,
     lengths_ptr,
@@ -404,23 +404,23 @@ def _split_mask_sparse_slots_kernel(
     kv_len,
     topk,
     chunk_topk,
-    NUM_SPLITS: tl.constexpr,
+    num_splits,
     HAS_LENGTHS: tl.constexpr,
     BLOCK_K: tl.constexpr,
 ):
     pid = tl.program_id(0).to(tl.int64)
-    row = pid // NUM_SPLITS
-    split = (pid % NUM_SPLITS).to(tl.int32)
+    row = pid // num_splits
+    split = (pid % num_splits).to(tl.int32)
     if HAS_LENGTHS:
         vlen = tl.load(lengths_ptr + row).to(tl.int32)
         vlen = tl.minimum(tl.maximum(vlen, 0), topk)
     else:
         vlen = topk
-    # Partition [0, vlen) evenly across NUM_SPLITS in 64-slot blocks (SM90
+    # Partition [0, vlen) evenly across num_splits in 64-slot blocks (SM90
     # FlashMLA B_TOPK=64). Because vlen <= topk and chunk_topk is a 128-aligned
-    # ceiling of max_split_len(topk, NUM_SPLITS), split_len <= chunk_topk holds
-    # for both power-of-2 and non-power-of-2 NUM_SPLITS.
-    split_len = tl.cdiv(tl.cdiv(vlen, NUM_SPLITS), 64) * 64
+    # ceiling of max_split_len(topk, num_splits), split_len <= chunk_topk holds
+    # for both power-of-2 and non-power-of-2 num_splits.
+    split_len = tl.cdiv(tl.cdiv(vlen, num_splits), 64) * 64
     src_start = split * split_len
     my_len = tl.maximum(tl.minimum(vlen - src_start, split_len), 0)
     tl.store(split_lens_out_ptr + pid, my_len)
@@ -451,6 +451,7 @@ def _split_mask_sparse_slots_kernel(
         "stride_out_head",
         "actual_heads",
         "d_v",
+        "num_splits",
     ]
 )
 def _merge_sparse_splits_kernel(
@@ -467,7 +468,7 @@ def _merge_sparse_splits_kernel(
     stride_out_head,
     actual_heads,
     d_v,
-    NUM_SPLITS: tl.constexpr,
+    num_splits,
     NUM_SPLITS_PAD: tl.constexpr,
     RETURN_LSE: tl.constexpr,
     BLOCK_D: tl.constexpr,
@@ -480,8 +481,8 @@ def _merge_sparse_splits_kernel(
     d_mask = dims < d_v
 
     splits = tl.arange(0, NUM_SPLITS_PAD)
-    in_split = splits < NUM_SPLITS
-    split_rows = token * NUM_SPLITS + splits.to(tl.int64)
+    in_split = splits < num_splits
+    split_rows = token * num_splits + splits.to(tl.int64)
     is_empty = tl.load(split_empty_ptr + split_rows, mask=in_split, other=1) != 0
     plse_base = partial_lse_ptr + head * stride_plse_head
     lse = tl.load(
@@ -679,7 +680,7 @@ def _split_mask_sparse_slots(
                 int(kv_len),
                 topk,
                 chunk_topk,
-                NUM_SPLITS=num_splits,
+                int(num_splits),
                 HAS_LENGTHS=has_lengths,
                 BLOCK_K=128,
             )
@@ -754,6 +755,7 @@ def _merge_sparse_splits(
     )
     if partial_out.is_cuda and tokens > 0 and actual_heads > 0:
         block_d = triton.next_power_of_2(min(d_v, 128))
+        num_splits_pad = 16 if num_splits <= 16 else triton.next_power_of_2(num_splits)
         _merge_sparse_splits_kernel[(tokens * actual_heads, triton.cdiv(d_v, block_d))](
             partial_out,
             partial_lse,
@@ -768,8 +770,8 @@ def _merge_sparse_splits(
             result.stride(1),
             actual_heads,
             d_v,
-            NUM_SPLITS=num_splits,
-            NUM_SPLITS_PAD=triton.next_power_of_2(num_splits),
+            int(num_splits),
+            NUM_SPLITS_PAD=num_splits_pad,
             RETURN_LSE=return_lse,
             BLOCK_D=block_d,
             num_warps=4,

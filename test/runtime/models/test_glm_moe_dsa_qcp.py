@@ -1126,6 +1126,345 @@ def test_unsharded_prefill_invariance_when_query_shard_is_none(
     assert seen_slots == [mapped_sentinel]
 
 
+# ---------------------------------------------------------------------------
+# Attention Head-TP exchanges on GlmMoeDsaAttention
+# ---------------------------------------------------------------------------
+
+
+def test_supports_head_tp_enabled_for_glm_moe_dsa_and_not_leaked_to_subclasses() -> (
+    None
+):
+    """GlmMoeDsaAttention supports head TP; subclasses overriding forward do not inherit it."""
+    head_tp_mapping = _qcp_mapping(rank=0, world_size=4, qcp=True, head_tp=True)
+    replicated_mapping = _qcp_mapping(rank=0, world_size=4, qcp=True, head_tp=False)
+
+    sharded = _make_attention(mapping=head_tp_mapping, layer_id=0)
+    replicated = _make_attention(mapping=replicated_mapping, layer_id=0)
+
+    assert sharded.supports_head_tp is True
+    assert sharded.has_head_tp is True
+    assert sharded.num_local_heads == 1
+    assert sharded.attn_mqa.tp_q_head_num == 4
+
+    assert replicated.has_head_tp is False
+    assert replicated.num_local_heads == 4
+
+    class _OverridingSubclass(GlmMoeDsaAttention):
+        def forward(self, *args, **kwargs):
+            raise AssertionError("not called")
+
+    cfg = _tiny_config()
+    with pytest.raises(NotImplementedError, match="head-TP"):
+        _OverridingSubclass(
+            config=cfg,
+            mapping=head_tp_mapping,
+            hidden_size=cfg.hidden_size,
+            num_heads=cfg.num_attention_heads,
+            qk_nope_head_dim=cfg.qk_nope_head_dim,
+            qk_rope_head_dim=cfg.qk_rope_head_dim,
+            v_head_dim=cfg.v_head_dim,
+            q_lora_rank=cfg.q_lora_rank,
+            kv_lora_rank=cfg.kv_lora_rank,
+            max_position_embeddings=cfg.max_position_embeddings,
+            layer_id=0,
+        )
+
+
+@pytest.mark.parametrize("narrow", [False, True])
+@pytest.mark.parametrize("rank", [0, 3])
+def test_qcp_head_tp_exchange_threads_gather_scatter_narrowing_and_project_output(
+    monkeypatch: pytest.MonkeyPatch, narrow: bool, rank: int
+) -> None:
+    """QCP + head_tp=4 gathers full q_norm, keeps full q/output, narrows pre-scatter, and runs project_output."""
+    # 3 tokens across 4 ranks -> row_counts=(1,1,1,0), sampled_rows_per_rank=(1,0,0,0).
+    # Rank 3 has 0 local rows and 0 sampled rows; rank 0 has 1 local row and 1 sampled row.
+    plan = QueryShardPlan.from_forward(
+        total_tokens=3, input_lengths=[3], size=4, rank=rank, device="cpu"
+    )
+    mapping = _qcp_mapping(rank=rank, world_size=4, qcp=True, head_tp=True)
+    attn = _make_attention(mapping=mapping, layer_id=0, index_topk=8)
+
+    log: list[tuple] = []
+
+    monkeypatch.setattr(
+        glm5,
+        "token_all_gather_rows",
+        lambda local_key, group, counts: torch.zeros((3, 16), dtype=local_key.dtype),
+    )
+
+    def fake_head_tp_gather_tokens(x, ctx):
+        del ctx
+        log.append(("gather_tokens", x.shape[0]))
+        return torch.ones((3, x.shape[1]), dtype=x.dtype)
+
+    class _RecordingQB(nn.Module):
+        def forward(self, x):
+            log.append(("q_b_proj", x.shape[0]))
+            return (
+                torch.ones(
+                    (x.shape[0], attn.num_local_heads * attn.qk_head_dim), dtype=x.dtype
+                ),
+                None,
+            )
+
+    def fake_absorb_qkv(q, latent, pos, ctx, locs, **kw):
+        del pos, ctx, locs, kw
+        log.append(("absorb_qkv", q.shape[0], latent.shape[0]))
+        return torch.ones(
+            (
+                latent.shape[0],
+                attn.num_heads,
+                attn.kv_lora_rank + attn.qk_rope_head_dim,
+            ),
+            dtype=q.dtype,
+        )
+
+    def fake_project_attended_heads(raw_attn, ctx, output, *, gate):
+        del ctx, gate
+        log.append(("project_attended_heads", raw_attn.shape[0], output.shape[0]))
+        output.fill_(7.0)
+        return output
+
+    def fake_project_output(attn_out, ctx, num_out_rows):
+        del ctx
+        log.append(("project_output", attn_out.shape[0], num_out_rows))
+        return attn_out.new_full((num_out_rows, attn.hidden_size), 9.0)
+
+    class _StubQKV(nn.Module):
+        def forward(self, x, _s, dt):
+            return torch.ones(
+                (
+                    x.shape[0],
+                    attn.q_lora_rank + attn.kv_lora_rank + attn.qk_rope_head_dim,
+                ),
+                dtype=dt,
+            )
+
+    class _StubNorm(nn.Module):
+        def forward(self, *, input_q_a, input_kv_a, output_q_a):
+            del input_kv_a
+            output_q_a.copy_(input_q_a)
+
+    class _StubIndexer(nn.Module):
+        weights_softmax_scale = 1.0
+
+        def forward(self, h, qn, pos):
+            del qn, pos
+            return GlmDsaIndexerOutput(
+                query=torch.zeros((h.shape[0], 2, 16), dtype=torch.bfloat16),
+                key=torch.zeros((h.shape[0], 16), dtype=torch.bfloat16),
+                weights=torch.zeros((h.shape[0], 2), dtype=torch.bfloat16),
+            )
+
+    attn.fused_qkv_a_proj_with_mqa = _StubQKV()
+    attn.fused_qk_layernorm = _StubNorm()
+    attn.indexer = _StubIndexer()
+    attn.head_tp_gather_tokens = fake_head_tp_gather_tokens
+    attn.q_b_proj = _RecordingQB()
+    attn.forward_absorb_qkv_proj = fake_absorb_qkv
+    attn.project_attended_heads = fake_project_attended_heads
+    attn.project_output = fake_project_output
+
+    meta = _make_query_shard_metadata(
+        plan, extend_lens=[3], prefix_lens=[0], group_slices=[slice(0, 1)]
+    )
+    backend = SimpleNamespace(
+        sparse_topk=SparseTopKShare(),
+        forward_decode_metadata=None,
+        chunked_prefill_metadata=SimpleNamespace(
+            extend_prefix_lens_cpu=torch.tensor([0], dtype=torch.int32),
+            extend_seq_lens_cpu=torch.tensor([3], dtype=torch.int32),
+            page_table=None,
+        ),
+        cache_placement=lambda _layer: None,
+        write_locations=lambda _layer, _mode: torch.tensor(
+            [0, 1, 2], dtype=torch.int64
+        ),
+        require_query_shard_metadata=lambda: meta,
+        forward_sparse_prefill=lambda **kw: (
+            log.append(("sparse_prefill", kw["q"].shape[0])),
+            torch.ones(
+                (kw["q"].shape[0], attn.num_heads * attn.kv_lora_rank),
+                dtype=kw["q"].dtype,
+            ),
+        )[1],
+    )
+    pool = SimpleNamespace(
+        index_k_page_size=64,
+        index_k_format="fp8_scaled",
+        set_index_k_buffer=lambda *a, **kw: None,
+    )
+    ctx = ForwardContext(
+        attn_backend=backend,
+        token_to_kv_pool=pool,
+        bs=1,
+        num_extends=1,
+        input_num_tokens=3,
+        forward_mode=ForwardMode.EXTEND,
+        output_layout=None,
+        gather_ids=torch.tensor([2], dtype=torch.long),
+        draft_narrowing=object() if narrow else None,
+        query_shard=plan,
+    )
+    comm = SimpleNamespace(pre_attn_comm=lambda x, _ctx: x)
+    hidden = torch.ones((plan.local_rows, attn.hidden_size), dtype=torch.bfloat16)
+    positions = torch.arange(plan.local_rows, dtype=torch.long)
+
+    if narrow:
+        with report_collective_sizing(ctx, 1, 1):
+            out = attn.forward(positions, hidden, ctx, comm)
+        expected_out_rows = plan.local_sampled_rows
+        expected_collective_rows = plan.sampled_rows_total  # 1
+    else:
+        out = attn.forward(positions, hidden, ctx, comm)
+        expected_out_rows = plan.local_rows
+        expected_collective_rows = plan.total_rows  # 3
+
+    assert out.shape == (expected_out_rows, attn.hidden_size)
+    assert log == [
+        ("gather_tokens", plan.local_rows),
+        ("q_b_proj", 3),
+        ("absorb_qkv", 3, plan.local_rows),
+        ("sparse_prefill", plan.local_rows),
+        ("project_attended_heads", expected_out_rows, expected_collective_rows),
+        ("project_output", expected_collective_rows, expected_out_rows),
+    ]
+
+
+def test_idle_dp_rank_joins_head_tp_decode_exchange_and_plain_idle_skips_attn() -> None:
+    """DP idle rank joins head-TP decode exchanges; plain layer still skips self_attn."""
+    # 1. Plain layer (has_head_tp=False): forward_idle_attn skips self_attn (test_aux_capture contract).
+    plain_layer = GlmMoeDsaDecoderLayer.__new__(GlmMoeDsaDecoderLayer)
+    nn.Module.__init__(plain_layer)
+    plain_calls = []
+
+    class _PlainAttn(nn.Module):
+        has_head_tp = False
+
+        def forward(self, **kw):
+            plain_calls.append(kw)
+
+    plain_layer.self_attn = _PlainAttn()
+    plain_layer.comm_manager = SimpleNamespace(gather_residual=lambda r, c: r)
+    idle_ctx = SimpleNamespace(forward_mode=ForwardMode.IDLE)
+    plain_layer.forward_idle_attn(
+        torch.empty(0, dtype=torch.long), torch.empty((0, 32)), idle_ctx, None
+    )
+    assert plain_calls == []
+
+    # 2. DP + head_tp=4 idle rank: forward_idle_attn enters self_attn and joins exchanges.
+    dp_head_tp = Mapping(
+        rank=3,
+        world_size=4,
+        attn_tp_size=1,
+        attn_dp_size=4,
+        attn_head_tp_size=4,
+        dense_tp_size=1,
+        dense_dp_size=4,
+        moe_tp_size=1,
+        moe_ep_size=4,
+        nprocs_per_node=4,
+    )
+    attn = _make_attention(mapping=dp_head_tp, layer_id=0)
+    assert attn.has_head_tp is True
+
+    events: list[tuple] = []
+    attn.head_tp_gather_tokens = lambda x, ctx: (
+        events.append(("gather_tokens", x.shape[0])),
+        torch.ones((2, x.shape[1]), dtype=x.dtype),
+    )[1]
+
+    class _StubQB(nn.Module):
+        def forward(self, x):
+            events.append(("q_b_proj", x.shape[0]))
+            return (
+                torch.ones(
+                    (x.shape[0], attn.num_local_heads * attn.qk_head_dim), dtype=x.dtype
+                ),
+                None,
+            )
+
+    attn.q_b_proj = _StubQB()
+    attn.forward_absorb_qkv_proj = lambda q, latent, pos, ctx, locs, **kw: (
+        events.append(("absorb_qkv", q.shape[0], latent.shape[0])),
+        q.new_empty(0, attn.num_heads, attn.kv_lora_rank + attn.qk_rope_head_dim),
+    )[1]
+
+    class _FailIndexer(nn.Module):
+        def forward(self, *a, **kw):
+            raise AssertionError(
+                "idle DP rank without query shard must not invoke indexer"
+            )
+
+    attn.indexer = _FailIndexer()
+
+    class _FailMQA(nn.Module):
+        layer_id = 0
+
+        def forward(self, *a, **kw):
+            raise AssertionError("idle DP rank with 0 rows must not invoke attn_mqa")
+
+    attn.attn_mqa = _FailMQA()
+    attn.head_tp_gather_heads = lambda x, ctx: (
+        events.append(("gather_heads", x.shape[0])),
+        torch.ones((2, attn.num_local_heads, attn.kv_lora_rank), dtype=x.dtype),
+    )[1]
+    attn.project_latent_values = lambda x, out, gate: (
+        events.append(("project_values", x.shape[0], out.shape[0])),
+        out.fill_(1.0),
+    )
+    attn.project_output = lambda out, ctx, num_rows: (
+        events.append(("project_output", out.shape[0], num_rows)),
+        out.new_empty(num_rows, attn.hidden_size),
+    )[1]
+
+    layer = GlmMoeDsaDecoderLayer.__new__(GlmMoeDsaDecoderLayer)
+    nn.Module.__init__(layer)
+    layer.self_attn = attn
+    layer.comm_manager = SimpleNamespace(
+        pre_attn_comm=lambda x, _ctx: x,
+        gather_residual=lambda r, _ctx: r,
+    )
+    backend = SimpleNamespace(
+        sparse_topk=SparseTopKShare(),
+        forward_decode_metadata=None,
+        cache_placement=lambda _layer: None,
+        takes_owned_decode_topk=lambda _layer: False,
+    )
+    pool = SimpleNamespace(
+        set_index_k_buffer=lambda *a, **kw: (_ for _ in ()).throw(
+            AssertionError("idle DP rank must not call set_index_k_buffer with 0 slots")
+        )
+    )
+    # Peer rank 0 holds 2 decode rows; this rank (rank 3) is idle (0 rows).
+    dp_ctx = ForwardContext(
+        attn_backend=backend,
+        token_to_kv_pool=pool,
+        bs=0,
+        num_extends=0,
+        input_num_tokens=0,
+        forward_mode=ForwardMode.IDLE,
+        output_layout=None,
+        global_num_tokens=[2, 0, 0, 0],
+        collective_global_num_tokens=[2, 0, 0, 0],
+        query_shard=None,
+    )
+    layer.forward_idle_attn(
+        torch.empty(0, dtype=torch.long),
+        torch.empty((0, attn.hidden_size), dtype=torch.bfloat16),
+        dp_ctx,
+        None,
+    )
+    assert events == [
+        ("gather_tokens", 0),
+        ("q_b_proj", 2),
+        ("absorb_qkv", 2, 0),
+        ("gather_heads", 0),
+        ("project_values", 2, 2),
+        ("project_output", 2, 0),
+    ]
+
+
 def test_dsa_backend_identity_workspace_slots_cache_and_reuse(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

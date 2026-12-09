@@ -1899,9 +1899,15 @@ class GlmDsaSparseAttentionMixin:
             )
         # An owned decode top-k's score gather can carry the absorbed query
         # to the sparse decode, which then skips its own gather.
+        exchanges = self.head_tp_exchanges(ctx)
+        if exchanges and has_prefill and num_decode_tokens > 0:
+            raise RuntimeError(
+                "attention head TP does not support mixed prefill+decode forwards"
+            )
         q = decode_query = query_rider = gathered_query = folded_prologue = None
         if (
-            should_compute_indexer
+            not exchanges
+            and should_compute_indexer
             and num_prefill_tokens == 0
             and decode_ctx is not None
             and self.owned_decode_topk
@@ -1936,7 +1942,7 @@ class GlmDsaSparseAttentionMixin:
                     query_rider = backend.dcp_decode_query_rider(
                         self.attn_mqa, decode_query
                     )
-        if should_compute_indexer:
+        if should_compute_indexer and (num_attn_tokens > 0 or shard is not None):
             if index_key_weights is None:
                 hidden_states = comm_manager.pre_attn_comm(hidden_states, ctx)
                 if valid_rows is not None:
@@ -1967,6 +1973,7 @@ class GlmDsaSparseAttentionMixin:
                 self.index_k_write_quantizes_query
                 and not has_prefill
                 and placement is None
+                and out_cache_loc.numel() > 0
             ):
                 index_slots, index_mask = resolve_write_slots(
                     out_cache_loc, placement, shared_topk
@@ -1986,6 +1993,7 @@ class GlmDsaSparseAttentionMixin:
                 self.index_query_mxfp4
                 and not has_prefill
                 and placement is None
+                and out_cache_loc.numel() > 0
                 and indexer_output.key_norm is not None
                 and ctx.token_to_kv_pool.index_k_format == "mxfp4"
             ):
@@ -1996,7 +2004,8 @@ class GlmDsaSparseAttentionMixin:
                     out_cache_loc, placement, shared_topk
                 )
                 if (
-                    projected_q is not None
+                    not exchanges
+                    and projected_q is not None
                     and decode_query is None
                     and decode_ctx is not None
                     and decode_start == 0
@@ -2041,16 +2050,17 @@ class GlmDsaSparseAttentionMixin:
                             key_norm=None,
                         )
                 else:
-                    index_slots, index_mask = resolve_write_slots(
-                        out_cache_loc, placement, shared_topk
-                    )
-                    ctx.token_to_kv_pool.set_index_k_buffer(
-                        self.attn_mqa.layer_id,
-                        index_slots,
-                        indexer_output.key,
-                        write_mask=index_mask,
-                        key_norm=indexer_output.key_norm,
-                    )
+                    if out_cache_loc.numel() > 0:
+                        index_slots, index_mask = resolve_write_slots(
+                            out_cache_loc, placement, shared_topk
+                        )
+                        ctx.token_to_kv_pool.set_index_k_buffer(
+                            self.attn_mqa.layer_id,
+                            index_slots,
+                            indexer_output.key,
+                            write_mask=index_mask,
+                            key_norm=indexer_output.key_norm,
+                        )
             if ctx.num_extends > 0:
                 shared_topk.prefill = self._compute_prefill_topk_indices(
                     indexer_output,
@@ -2086,16 +2096,42 @@ class GlmDsaSparseAttentionMixin:
         if q is None and decode_query is None:
             if projected_q is not None:
                 q = projected_q
-            elif q_norm.shape[0] == 0:
-                q = q_norm.new_empty(0, self.num_local_heads * self.qk_head_dim)
             else:
-                q = self.q_b_proj(q_norm)[0]
-        attn_output = torch.empty(
-            num_attn_tokens,
-            self.num_local_heads * self.v_head_dim,
-            dtype=q_norm.dtype,
-            device=q_norm.device,
-        )
+                q_in = self.head_tp_gather_tokens(q_norm, ctx) if exchanges else q_norm
+                if q_in.shape[0] == 0:
+                    q = q_in.new_empty(0, self.num_local_heads * self.qk_head_dim)
+                else:
+                    q = self.q_b_proj(q_in)[0]
+
+        narrow_ids: torch.Tensor | None = None
+        if exchanges:
+            if ctx.draft_narrowing is not None:
+                if shard is not None:
+                    narrow_ids = shard.local_sampled_index
+                elif ctx.forward_mode.is_idle():
+                    narrow_ids = q_norm.new_empty(0, dtype=torch.long)
+                else:
+                    narrow_ids = ctx.gather_ids
+                local_out_rows = int(narrow_ids.numel())
+            else:
+                local_out_rows = num_attn_tokens
+            out_counts = self.head_tp_leg_row_counts(
+                ctx, local_out_rows, collective=True
+            )
+            attn_output = torch.empty(
+                sum(out_counts),
+                self.num_local_heads * self.v_head_dim,
+                dtype=q_norm.dtype,
+                device=q_norm.device,
+            )
+        else:
+            out_counts = None
+            attn_output = torch.empty(
+                num_attn_tokens,
+                self.num_local_heads * self.v_head_dim,
+                dtype=q_norm.dtype,
+                device=q_norm.device,
+            )
 
         if ctx.num_extends > 0:
             prefill_ctx = replace(
@@ -2110,20 +2146,36 @@ class GlmDsaSparseAttentionMixin:
                 )
             self.forward_dsa_sparse_prefill(
                 positions[:num_prefill_tokens],
-                q[:num_prefill_tokens],
+                q if exchanges else q[:num_prefill_tokens],
                 latent_cache[:num_prefill_tokens],
                 prefill_ctx,
                 prefill_locs,
-                attn_output[:num_prefill_tokens],
+                attn_output if exchanges else attn_output[:num_prefill_tokens],
                 prefill_topk=shared_topk.prefill,
+                narrow_ids=narrow_ids,
             )
 
-        if num_decode_tokens > 0:
-            if shared_topk.decode is None:
+        run_decode = num_decode_tokens > 0 or (
+            exchanges and not has_prefill and sum(out_counts) > 0
+        )
+        if run_decode:
+            if num_decode_tokens > 0 and shared_topk.decode is None:
                 raise RuntimeError(
                     "GLM DSA sparse decode requires computed top-k indices."
                 )
-            topk_owned = shared_topk.decode.owned_placement is not None
+            if decode_ctx is None:
+                decode_ctx = replace(
+                    ctx,
+                    bs=0,
+                    num_extends=0,
+                    input_num_tokens=0,
+                    forward_mode=ForwardMode.DECODE,
+                )
+                decode_locs = positions.new_empty(0, dtype=torch.int64)
+            topk_owned = (
+                shared_topk.decode is not None
+                and shared_topk.decode.owned_placement is not None
+            )
             if decode_query is None and folded_prologue is not None:
                 decode_query, _, absorbed = folded_prologue
                 if not absorbed:
@@ -2135,27 +2187,30 @@ class GlmDsaSparseAttentionMixin:
                     )
             elif decode_query is None:
                 decode_query = self.forward_absorb_qkv_proj(
-                    q[decode_start:decode_end],
+                    q if exchanges else q[decode_start:decode_end],
                     latent_cache[decode_start:decode_end],
                     positions[decode_start:decode_end],
                     decode_ctx,
                     decode_locs,
                 )
             self.decode_topk_fork.join()
-            topk_indices, topk_lens = self._slice_decode_topk(
-                shared_topk.decode,
-                decode_start,
-                decode_end,
-                owned_placement=(
-                    backend.cache_placement(self.attn_mqa)
-                    if topk_owned and backend.takes_owned_decode_topk(self.attn_mqa)
-                    else None
-                ),
-            )
+            if num_decode_tokens > 0:
+                topk_indices, topk_lens = self._slice_decode_topk(
+                    shared_topk.decode,
+                    decode_start,
+                    decode_end,
+                    owned_placement=(
+                        backend.cache_placement(self.attn_mqa)
+                        if topk_owned and backend.takes_owned_decode_topk(self.attn_mqa)
+                        else None
+                    ),
+                )
+            else:
+                topk_indices = topk_lens = None
             self.forward_absorb_attn_v_proj(
                 decode_query,
                 decode_ctx,
-                attn_output[decode_start:decode_end],
+                attn_output if exchanges else attn_output[decode_start:decode_end],
                 topk_indices=topk_indices,
                 topk_lens=topk_lens,
                 output_gate=(
@@ -2165,6 +2220,7 @@ class GlmDsaSparseAttentionMixin:
                 ),
                 topk_owned=topk_owned,
                 gathered_query=gathered_query,
+                narrow_ids=narrow_ids,
             )
 
         return attn_output
@@ -2180,6 +2236,7 @@ class GlmDsaSparseAttentionMixin:
         *,
         prefill_topk: GlmDsaPrefillTopK,
         cache_num_tokens: int | None = None,
+        narrow_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
         Q = self.forward_absorb_qkv_proj(
             q,
@@ -2203,6 +2260,18 @@ class GlmDsaSparseAttentionMixin:
                 row_requests=prefill_topk.row_requests,
             )
         )
+        if narrow_ids is not None:
+            attn_output = ctx.attn_backend.forward_sparse_prefill(
+                q=Q,
+                layer=self.attn_mqa,
+                token_to_kv_pool=ctx.token_to_kv_pool,
+                kv_seq_lens=prefill_topk.kv_seq_lens,
+                topk_slots=topk_slots,
+                topk_lens=prefill_topk.topk_lens,
+                max_seq_len=prefill_topk.max_seq_len,
+            )
+            attn_output = attn_output.index_select(0, narrow_ids)
+            return self.project_attended_heads(attn_output, ctx, output, gate=None)
         # The host's sparse core + value projection (``mla_project_value``
         # is this bmm on NVIDIA; the gluon kernel elsewhere).
         return self.sparse_prefill_attn_v_proj(
@@ -2253,13 +2322,19 @@ class GlmDsaSparseAttentionMixin:
         output_gate: torch.Tensor | None = None,
         topk_owned: bool = False,
         gathered_query: torch.Tensor | None = None,
+        narrow_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        exchanges = self.head_tp_exchanges(ctx)
+        if exchanges and output_gate is not None:
+            raise NotImplementedError(
+                "attention head TP does not support an output gate"
+            )
         # Backends that neither take an owned top-k nor project decode values
         # keep their signature.
         owned = {"topk_owned": True} if topk_owned else {}
         if gathered_query is not None:
             owned["gathered_query"] = gathered_query
-        value_weight = self.owned_decode_value_weight()
+        value_weight = None if exchanges else self.owned_decode_value_weight()
         if value_weight is not None and not (
             topk_owned
             or (
@@ -2282,20 +2357,31 @@ class GlmDsaSparseAttentionMixin:
                 out=output,
                 group_weight=self.group_value_weight,
             )
-        attn_output = self.attn_mqa(
-            Q,
-            k=None,
-            v=None,
-            positions=None,
-            ctx=ctx,
-            topk_indices=topk_indices,
-            topk_lens=topk_lens,
-            **owned,
-        )
+        if Q.shape[0] == 0 and _active_query_shard(ctx) is None:
+            attn_output = Q.new_empty(0, Q.shape[1] * self.kv_lora_rank)
+        else:
+            attn_output = self.attn_mqa(
+                Q,
+                k=None,
+                v=None,
+                positions=None,
+                ctx=ctx,
+                topk_indices=topk_indices,
+                topk_lens=topk_lens,
+                **owned,
+            )
         if value_weight is not None:
             return output
-        attn_output = attn_output.view(-1, self.num_local_heads, self.kv_lora_rank)
-        self.project_latent_values(attn_output, output, output_gate)
+        if narrow_ids is not None:
+            attn_output = attn_output.index_select(0, narrow_ids)
+        if exchanges:
+            attn_output = self.head_tp_gather_heads(
+                attn_output.view(-1, self.num_heads, self.kv_lora_rank), ctx
+            )
+        else:
+            attn_output = attn_output.view(-1, self.num_local_heads, self.kv_lora_rank)
+        if attn_output.shape[0] > 0:
+            self.project_latent_values(attn_output, output, output_gate)
         return output
 
     def owned_decode_value_weight(self) -> torch.Tensor | None:
@@ -2355,6 +2441,10 @@ class GlmDsaSparseAttentionMixin:
 class GlmMoeDsaAttention(GlmDsaSparseAttentionMixin, DeepseekV3AttentionMLA):
     _RAGGED_PREFILL_BACKENDS = ("trtllm_mla", "tokenspeed_mla", "dsa")
     rope_is_neox_style = False
+
+    @property
+    def supports_head_tp(self) -> bool:
+        return type(self).forward is GlmMoeDsaAttention.forward
 
     def __init__(
         self,
@@ -2470,9 +2560,9 @@ class GlmMoeDsaAttention(GlmDsaSparseAttentionMixin, DeepseekV3AttentionMLA):
         norms + MoE stay graphed; direct call otherwise (see ``break_point``).
         """
         shard = _active_query_shard(ctx)
-        # Empty (idle / DP-idle) batch: explicit skip unless a query shard
-        # requires joining KV/index-K/history collectives.
-        if hidden_states.shape[0] == 0 and shard is None:
+        # Empty (idle / DP-idle) batch: explicit skip unless a query shard or
+        # head-TP group requires joining collectives.
+        if hidden_states.shape[0] == 0 and shard is None and not self.has_head_tp:
             return hidden_states
         _qkv_width = self.q_lora_rank + self.kv_lora_rank + self.qk_rope_head_dim
         if hidden_states.shape[0] == 0:
@@ -2497,8 +2587,11 @@ class GlmMoeDsaAttention(GlmDsaSparseAttentionMixin, DeepseekV3AttentionMLA):
         if q_a.size(0) > 0:
             self.fused_qk_layernorm(input_q_a=q_a, input_kv_a=kv_a, output_q_a=q_norm)
 
+        # Keep decode top-k synchronous under head-TP exchanges so KVP top-k
+        # collectives never overlap head-TP collectives on a second stream.
         fork_decode_topk = (
-            ctx.num_extends == 0
+            not self.head_tp_exchanges(ctx)
+            and ctx.num_extends == 0
             and ctx.bs > 0
             and (
                 not self.skip_indexer_topk
@@ -2510,14 +2603,25 @@ class GlmMoeDsaAttention(GlmDsaSparseAttentionMixin, DeepseekV3AttentionMLA):
                 positions, hidden_states, q_norm, latent_cache, ctx, comm_manager
             )
         if ctx.draft_narrowing is not None:
-            gather_ids = (
-                shard.local_sampled_index if shard is not None else ctx.gather_ids
+            if shard is not None:
+                gather_ids = shard.local_sampled_index
+            elif ctx.forward_mode.is_idle():
+                gather_ids = attn_output.new_empty(0, dtype=torch.long)
+            else:
+                gather_ids = ctx.gather_ids
+            if not self.head_tp_exchanges(ctx):
+                attn_output = attn_output.index_select(0, gather_ids)
+            num_out_rows = int(gather_ids.numel())
+        else:
+            valid_rows = current_valid_rows()
+            num_out_rows = (
+                valid_rows
+                if valid_rows is not None and valid_rows < q_norm.shape[0]
+                else q_norm.shape[0]
             )
-            attn_output = attn_output.index_select(0, gather_ids)
-        if attn_output.shape[0] == 0:
+        if not self.has_head_tp and attn_output.shape[0] == 0:
             return attn_output.new_empty(0, self.hidden_size)
-        output, _ = self.o_proj(attn_output)
-        return output
+        return self.project_output(attn_output, ctx, num_out_rows)
 
 
 class GlmMoeDsaDecoderLayer(DeepseekV3DecoderLayer):
@@ -2587,6 +2691,13 @@ class GlmMoeDsaDecoderLayer(DeepseekV3DecoderLayer):
         ctx: ForwardContext,
         aux_hidden_states: list[torch.Tensor] | None,
     ) -> None:
+        if self.self_attn.has_head_tp:
+            self.self_attn(
+                positions=positions,
+                hidden_states=hidden_states,
+                ctx=ctx,
+                comm_manager=self.comm_manager,
+            )
         # No rows, but the tap and its gather stay aligned across ranks.
         capture_layer_input(self.comm_manager, hidden_states, ctx, aux_hidden_states)
 

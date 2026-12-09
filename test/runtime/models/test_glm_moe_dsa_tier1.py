@@ -199,6 +199,7 @@ def test_forward_opens_decode_topk_fork_scope_with_exact_enable_condition(
     """GlmMoeDsaAttention.forward wraps forward_dsa_core in decode_topk_fork.scope."""
     attn = GlmMoeDsaAttention.__new__(GlmMoeDsaAttention)
     nn.Module.__init__(attn)
+    attn.has_head_tp = False
     attn.q_lora_rank = 4
     attn.kv_lora_rank = 4
     attn.qk_rope_head_dim = 2
@@ -257,6 +258,7 @@ def test_forward_opens_decode_topk_fork_scope_with_exact_enable_condition(
 def test_forward_empty_batch_returns_before_fork_scope() -> None:
     attn = GlmMoeDsaAttention.__new__(GlmMoeDsaAttention)
     nn.Module.__init__(attn)
+    attn.has_head_tp = False
     entered = False
 
     class _FailFork:

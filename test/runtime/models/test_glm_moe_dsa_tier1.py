@@ -511,3 +511,143 @@ def test_owned_decode_topk_target_only_and_value_weight_skipped() -> None:
     assert target_attn.owned_decode_value_weight() is None
     assert nextn_attn.owned_decode_value_weight() is None
 
+
+@pytest.mark.parametrize(
+    "draft_cls", [GlmMoeDsaForCausalLMNextN, DeepseekV32ForCausalLMNextN]
+)
+def test_nextn_keeps_draft_overlap_disabled(
+    draft_cls: type[GlmMoeDsaForCausalLMNextN],
+) -> None:
+    """GlmMoeDsaForCausalLMNextN (and V3.2 alias) keeps draft overlap disabled to avoid TP8 sync overhead."""
+    assert draft_cls.compute_dsa_topk_first_step is True
+    assert getattr(draft_cls, "supports_draft_overlap", False) is False
+
+    draft_stub = draft_cls.__new__(draft_cls)
+    nn.Module.__init__(draft_stub)
+    assert not isinstance(draft_stub, DraftOverlapModel)
+
+    drafter = Eagle.__new__(Eagle)
+    drafter.draft_model_runner = SimpleNamespace(model=draft_stub)
+    drafter.spec_num_steps = 3
+    drafter.tree_spec = None
+    drafter.draft_sampler = None
+    drafter.draft_reads_token_history = False
+
+    assert drafter.decode_overlap_ineligibility() is not None
+    assert (
+        draft_overlap_ineligibility(
+            nvidia_decode_graphs=True,
+            pp_size=1,
+            dp_size=1,
+            spec_algo="MTP",
+            drafter=drafter,
+            grammar_backend="none",
+            shared_moe_row_masks=False,
+            cache_layers=lambda: (set(range(78)), {78}),
+            separate_metadata=True,
+        )
+        is not None
+    )
+
+
+@pytest.mark.parametrize("vocab_size", [512, 500])
+@pytest.mark.parametrize(
+    (
+        "attn_dp_size",
+        "attn_tp_size",
+        "lm_head_tp_size",
+        "expected_head_cls",
+        "expected_dp_lm_head_tp",
+    ),
+    [
+        (1, 8, None, ParallelLMHead, False),
+        (8, 1, None, ReplicatedLinear, False),
+        (8, 1, 8, ParallelLMHead, True),
+        (4, 2, None, ReplicatedLinear, False),
+        (4, 2, 2, ParallelLMHead, True),
+        (4, 2, 8, ParallelLMHead, True),
+        (2, 4, 1, ReplicatedLinear, False),
+        (2, 4, 2, ParallelLMHead, True),
+        (2, 4, 8, ParallelLMHead, True),
+    ],
+)
+def test_nextn_lm_head_and_logits_processor_match_target_across_dp_and_lm_head_tp(
+    monkeypatch: pytest.MonkeyPatch,
+    vocab_size: int,
+    attn_dp_size: int,
+    attn_tp_size: int,
+    lm_head_tp_size: int | None,
+    expected_head_cls: type[nn.Module],
+    expected_dp_lm_head_tp: bool,
+) -> None:
+    """NextN LM head and LogitsProcessor follow mapping.lm_head and pass _check_shared_head_layout."""
+    hidden_size = 8
+    cfg = SimpleNamespace(
+        vocab_size=vocab_size,
+        hidden_size=hidden_size,
+        tie_word_embeddings=False,
+        index_share_for_mtp_iteration=False,
+    )
+
+    class _LightweightNextNModel(nn.Module):
+        def __init__(self, config, mapping: Mapping, quant_config=None) -> None:
+            super().__init__()
+            self.embed_tokens = VocabParallelEmbedding(
+                config.vocab_size,
+                config.hidden_size,
+                params_dtype=torch.bfloat16,
+                tp_rank=mapping.attn.tp_rank,
+                tp_size=mapping.attn.tp_size,
+                tp_group=mapping.attn.tp_group,
+            )
+
+    monkeypatch.setattr(
+        glm_moe_dsa_nextn, "GlmMoeDsaModelNextN", _LightweightNextNModel
+    )
+    monkeypatch.setitem(global_server_args_dict, "logprob_order", "torch")
+
+    for rank in (0, 3):
+        mapping = Mapping(
+            rank=rank,
+            world_size=8,
+            attn_tp_size=attn_tp_size,
+            attn_dp_size=attn_dp_size,
+            lm_head_tp_size=lm_head_tp_size,
+            dense_tp_size=8 if attn_dp_size > 1 else attn_tp_size,
+            dense_dp_size=1,
+            moe_tp_size=1,
+            moe_ep_size=8,
+            nprocs_per_node=8,
+        )
+        target = GlmMoeDsaForCausalLM.__new__(GlmMoeDsaForCausalLM)
+        nn.Module.__init__(target)
+        target.config = cfg
+        target.mapping = mapping
+        target.lm_head = target.resolve_lm_head(cfg, quant_config=None, prefix="")
+        target.logits_processor = target.resolve_logits_processor(cfg)
+
+        for draft_cls in (GlmMoeDsaForCausalLMNextN, DeepseekV32ForCausalLMNextN):
+            draft = draft_cls(cfg, mapping=mapping, quant_config=None)
+
+            assert type(target.lm_head) is expected_head_cls
+            assert type(draft.lm_head) is expected_head_cls
+            assert draft.lm_head.weight.shape == target.lm_head.weight.shape
+
+            lp = draft.logits_processor
+            assert lp.do_argmax is True
+            assert lp.skip_all_gather is mapping.attn.has_dp
+            assert lp.tp_rank == mapping.lm_head.tp_rank
+            assert lp.tp_size == mapping.lm_head.tp_size
+            assert lp.tp_group == mapping.lm_head.tp_group
+            assert lp.attn_tp_size == mapping.attn.tp_size
+            assert lp.dp_lm_head_tp is expected_dp_lm_head_tp
+
+            _check_shared_head_layout(target, draft)
+
+            target_embed = VocabParallelEmbedding(
+                vocab_size, hidden_size, params_dtype=torch.bfloat16
+            ).weight
+            draft.set_embed_and_head(target_embed, target.lm_head.weight)
+            assert draft.model.embed_tokens.tp_size == 1
+            assert draft.model.embed_tokens.weight is target_embed
+            assert draft.lm_head.weight is target.lm_head.weight

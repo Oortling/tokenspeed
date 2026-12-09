@@ -1465,6 +1465,50 @@ def test_idle_dp_rank_joins_head_tp_decode_exchange_and_plain_idle_skips_attn() 
     ]
 
 
+# ---------------------------------------------------------------------------
+# Real 4-rank CPU gloo numerical parity directly on GlmMoeDsaAttention
+# ---------------------------------------------------------------------------
+
+_GLOO_WORLD = 4
+_GLOO_HIDDEN = 32
+_GLOO_NUM_HEADS = 8
+_GLOO_QK_NOPE, _GLOO_QK_ROPE, _GLOO_V_DIM = 8, 4, 6
+_GLOO_Q_LORA, _GLOO_KV_LORA = 16, 12
+
+
+def _gloo_init(rank: int, rendezvous: str, mapping: Mapping) -> None:
+    from tokenspeed.runtime.distributed.comm_backend.nccl import NcclBackend
+    from tokenspeed.runtime.distributed.comm_backend.registry import set_global_backend
+    from tokenspeed.runtime.distributed.process_group_manager import (
+        process_group_manager as pg_manager,
+    )
+
+    set_global_backend(NcclBackend())
+    pg_manager.init_distributed(
+        mapping,
+        distributed_init_method=rendezvous,
+        backend="gloo",
+        timeout=60,
+    )
+    for group in (
+        mapping.attn.tp_group,
+        mapping.attn.head_tp_group,
+        mapping.attn.qcp_group,
+        mapping.dense.tp_group,
+        mapping.moe.tp_ep_group,
+        mapping.lm_head.tp_group,
+    ):
+        if len(group) == 1 or pg_manager.has_process_group("nccl", group):
+            continue
+        pg_manager.init_process_group(group, backend="gloo")
+        pg_manager.register_process_group(
+            "nccl", group, pg_manager.get_process_group("gloo", group)
+        )
+    global_server_args_dict["force_deterministic_rsag"] = True
+    global_server_args_dict["logprob_order"] = "torch"
+    global_server_args_dict["mapping"] = mapping
+
+
 def test_dsa_backend_identity_workspace_slots_cache_and_reuse(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1672,3 +1716,221 @@ def test_dsa_backend_identity_workspace_slots_shared_with_draft_and_cleared_on_r
     del workspace, target, draft, t_slots, d_slots, d_grown, t_after_grow, reallocated
     gc.collect()
     assert ws_key not in dsa_mod._WORKSPACE_IDENTITY_SLOTS
+
+
+def _cpu_vocab_parallel_argmax_keys(
+    logits: torch.Tensor, *, vocab_offset: int, out: torch.Tensor
+) -> torch.Tensor:
+    """CPU reference matching tokenspeed_kernel.ops.sampling.triton.vocab_parallel_argmax."""
+    if logits.shape[0] == 0:
+        return out
+    vals, local_idx = logits.float().max(dim=-1)
+    bits = vals.view(torch.int32)
+    bits = torch.where(vals == 0.0, torch.zeros_like(bits), bits)
+    ordered = torch.where(bits < 0, bits ^ 0x7FFFFFFF, bits)
+    ordered = torch.where(
+        torch.isnan(vals), torch.full_like(ordered, 0x7FFFFFFF), ordered
+    ).to(torch.int64)
+    global_idx = local_idx.to(torch.int64) + vocab_offset
+    out.copy_((ordered << 32) | (0xFFFFFFFF - global_idx))
+    return out
+
+
+def _cpu_argmax_key_index(keys: torch.Tensor, *, out: torch.Tensor) -> torch.Tensor:
+    if keys.numel() == 0:
+        return out
+    out.copy_((0xFFFFFFFF - (keys & 0xFFFFFFFF)).to(out.dtype))
+    return out
+
+
+def _gloo_dp2_tp2_lmhead_tp4_dist_argmax_worker(rank: int, rendezvous: str) -> None:
+    """4-rank gloo worker: DP2/attn_tp=2/lm_head_tp=4 (_row_replicas=2) with _dist_argmax_state active."""
+    from tokenspeed.runtime.layers import logits_processor as lp_mod
+
+    mapping = Mapping(
+        rank=rank,
+        world_size=_GLOO_WORLD,
+        attn_dp_size=2,
+        attn_tp_size=2,
+        lm_head_tp_size=4,
+        dense_tp_size=4,
+        dense_dp_size=1,
+        moe_tp_size=1,
+        moe_ep_size=4,
+        nprocs_per_node=_GLOO_WORLD,
+    )
+    _gloo_init(rank, rendezvous, mapping)
+    try:
+        # Exercise real non-vetoed distributed argmax path (not force_deterministic_rsag=True).
+        global_server_args_dict["force_deterministic_rsag"] = False
+        global_server_args_dict["numerics"] = "auto"
+        orig_keys = lp_mod.vocab_parallel_argmax_keys
+        orig_idx = lp_mod.argmax_key_index
+        argmax_calls = 0
+
+        def _counting_vocab_parallel_argmax_keys(*args, **kwargs):
+            nonlocal argmax_calls
+            argmax_calls += 1
+            return _cpu_vocab_parallel_argmax_keys(*args, **kwargs)
+
+        lp_mod.vocab_parallel_argmax_keys = _counting_vocab_parallel_argmax_keys
+        lp_mod.argmax_key_index = _cpu_argmax_key_index
+        try:
+            hidden_dim = _GLOO_HIDDEN
+            vocab_size = 64
+            shard_v = vocab_size // _GLOO_WORLD
+            gen = torch.Generator().manual_seed(202)
+            full_w = torch.randn(vocab_size, hidden_dim, generator=gen) / (
+                hidden_dim**0.5
+            )
+            dp0_h = torch.randn(2, hidden_dim, generator=gen)
+            dp1_h = torch.randn(1, hidden_dim, generator=gen)
+
+            is_dp0 = mapping.attn.dp_rank == 0
+            own_h = dp0_h if is_dp0 else dp1_h
+            own_bs = own_h.shape[0]
+            # Step-0 verify narrowing: 2-token windows [4, 4, 2, 2] narrow to bs [2, 2, 1, 1].
+            own_tokens = own_bs * 2
+            ctx = ForwardContext(
+                attn_backend=None,
+                token_to_kv_pool=None,
+                bs=own_bs,
+                num_extends=0,
+                input_num_tokens=own_tokens,
+                forward_mode=ForwardMode.DECODE,
+                output_layout=None,
+                gather_ids=torch.arange(1, own_tokens, 2, dtype=torch.long),
+                draft_narrowing=SimpleNamespace(),
+                all_decode_or_idle=True,
+                global_num_tokens=[4, 4, 2, 2],
+                global_bs=[2, 2, 1, 1],
+                query_shard=None,
+            )
+
+            draft = GlmMoeDsaForCausalLMNextN.__new__(GlmMoeDsaForCausalLMNextN)
+            nn.Module.__init__(draft)
+            draft.mapping = mapping
+            draft.lm_head = ParallelLMHead(
+                vocab_size,
+                hidden_dim,
+                params_dtype=torch.float32,
+                tp_rank=mapping.lm_head.tp_rank,
+                tp_size=mapping.lm_head.tp_size,
+                tp_group=mapping.lm_head.tp_group,
+            )
+            with torch.no_grad():
+                draft.lm_head.weight.copy_(
+                    full_w[rank * shard_v : (rank + 1) * shard_v]
+                )
+            draft.logits_processor = LogitsProcessor(
+                SimpleNamespace(vocab_size=vocab_size, hidden_size=hidden_dim),
+                skip_all_gather=True,
+                do_argmax=True,
+                tp_rank=mapping.lm_head.tp_rank,
+                tp_size=mapping.lm_head.tp_size,
+                tp_group=mapping.lm_head.tp_group,
+                attn_tp_size=mapping.attn.tp_size,
+                dp_lm_head_tp=True,
+            )
+            draft.logits_processor.prepare_communication(draft.lm_head)
+            assert draft.logits_processor._row_replicas == 2
+            assert draft.logits_processor._dist_argmax_state is not None
+
+            draft.model = lambda _ids, _pos, _c, captured_hidden_states=None: (
+                own_h,
+                None,
+            )
+            out = draft.forward(
+                ctx,
+                torch.zeros(own_tokens, dtype=torch.long),
+                torch.arange(own_tokens, dtype=torch.long),
+            )
+            expected_logits = own_h @ full_w.T
+            expected_ids = torch.argmax(expected_logits, dim=-1)
+            assert argmax_calls == 1
+            assert tuple(out.next_token_ids.shape) == (own_bs,)
+            assert torch.equal(out.next_token_ids, expected_ids)
+            assert out.next_token_logits.shape[-1] == shard_v
+            torch.testing.assert_close(
+                out.next_token_logits,
+                expected_logits[:, rank * shard_v : (rank + 1) * shard_v],
+                atol=1e-4,
+                rtol=1e-4,
+            )
+
+            # Padded-vocab fallback: vocab_size=50 pads to 64 (16/rank * 4 != 50),
+            # so _dist_argmax_state is None and forward falls back to full-vocab
+            # gathered logits [own_bs, 50] without invoking sharded argmax.
+            pad_vocab_size = 50
+            full_w_pad = full_w[:pad_vocab_size]
+            draft_pad = GlmMoeDsaForCausalLMNextN.__new__(GlmMoeDsaForCausalLMNextN)
+            nn.Module.__init__(draft_pad)
+            draft_pad.mapping = mapping
+            draft_pad.lm_head = ParallelLMHead(
+                pad_vocab_size,
+                hidden_dim,
+                params_dtype=torch.float32,
+                tp_rank=mapping.lm_head.tp_rank,
+                tp_size=mapping.lm_head.tp_size,
+                tp_group=mapping.lm_head.tp_group,
+            )
+            pad_shard_v = draft_pad.lm_head.num_embeddings_per_partition
+            with torch.no_grad():
+                draft_pad.lm_head.weight.zero_()
+                start = rank * pad_shard_v
+                valid = max(0, min(pad_vocab_size - start, pad_shard_v))
+                if valid > 0:
+                    draft_pad.lm_head.weight[:valid].copy_(
+                        full_w_pad[start : start + valid]
+                    )
+            draft_pad.logits_processor = LogitsProcessor(
+                SimpleNamespace(vocab_size=pad_vocab_size, hidden_size=hidden_dim),
+                skip_all_gather=True,
+                do_argmax=True,
+                tp_rank=mapping.lm_head.tp_rank,
+                tp_size=mapping.lm_head.tp_size,
+                tp_group=mapping.lm_head.tp_group,
+                attn_tp_size=mapping.attn.tp_size,
+                dp_lm_head_tp=True,
+            )
+            draft_pad.logits_processor.prepare_communication(draft_pad.lm_head)
+            assert draft_pad.logits_processor._dist_argmax_eligible() is True
+            assert draft_pad.logits_processor._row_replicas == 2
+            assert draft_pad.logits_processor._dist_argmax_state is None
+            # CPU gloo tensors use the standard all-gather path rather than CUDA multicast RSAG.
+            draft_pad.logits_processor._all_gather_state = None
+
+            draft_pad.model = lambda _ids, _pos, _c, captured_hidden_states=None: (
+                own_h,
+                None,
+            )
+            out_pad = draft_pad.forward(
+                ctx,
+                torch.zeros(own_tokens, dtype=torch.long),
+                torch.arange(own_tokens, dtype=torch.long),
+            )
+            expected_pad_logits = own_h @ full_w_pad.T
+            expected_pad_ids = torch.argmax(expected_pad_logits, dim=-1)
+            assert argmax_calls == 1
+            assert tuple(out_pad.next_token_logits.shape) == (own_bs, pad_vocab_size)
+            assert tuple(out_pad.next_token_ids.shape) == (own_bs,)
+            torch.testing.assert_close(
+                out_pad.next_token_logits, expected_pad_logits, atol=1e-4, rtol=1e-4
+            )
+            assert torch.equal(out_pad.next_token_ids, expected_pad_ids)
+            dist.barrier()
+        finally:
+            lp_mod.vocab_parallel_argmax_keys = orig_keys
+            lp_mod.argmax_key_index = orig_idx
+    finally:
+        dist.destroy_process_group()
+
+
+def test_glm_moe_dsa_dp2_tp2_lmhead_tp4_dist_argmax_gloo(tmp_path) -> None:
+    """4-rank gloo DP2/attn_tp=2/lm_head_tp=4 (_row_replicas=2) with active _dist_argmax_state."""
+    mp.spawn(
+        _gloo_dp2_tp2_lmhead_tp4_dist_argmax_worker,
+        args=((tmp_path / "rv_dp2_tp2_lmhead_tp4").as_uri(),),
+        nprocs=_GLOO_WORLD,
+        join=True,
+    )

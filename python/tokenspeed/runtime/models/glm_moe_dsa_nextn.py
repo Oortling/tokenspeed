@@ -135,7 +135,9 @@ class GlmMoeDsaForCausalLMNextN(DeepseekNextNWeights, GlmMoeDsaForCausalLM):
             config, mapping=self.mapping, quant_config=quant_config
         )
 
-        if self.mapping.attn.has_dp:
+        # The draft shares the target's LM-head layout (mapping.lm_head):
+        # replicated under attention DP unless --lm-head-tp-size shards it.
+        if self.mapping.attn.has_dp and not self.mapping.lm_head.has_tp:
             self.lm_head = ReplicatedLinear(
                 config.hidden_size,
                 config.vocab_size,
@@ -146,19 +148,19 @@ class GlmMoeDsaForCausalLMNextN(DeepseekNextNWeights, GlmMoeDsaForCausalLM):
                 config.vocab_size,
                 config.hidden_size,
                 quant_config=quant_config,
-                tp_rank=self.mapping.attn.tp_rank,
-                tp_size=self.mapping.attn.tp_size,
-                tp_group=self.mapping.attn.tp_group,
+                tp_rank=self.mapping.lm_head.tp_rank,
+                tp_size=self.mapping.lm_head.tp_size,
+                tp_group=self.mapping.lm_head.tp_group,
             )
         self.logits_processor = LogitsProcessor(
             config,
             skip_all_gather=self.mapping.attn.has_dp,
             do_argmax=True,
-            tp_rank=self.mapping.attn.tp_rank,
-            tp_size=self.mapping.attn.tp_size,
-            tp_group=self.mapping.attn.tp_group,
+            tp_rank=self.mapping.lm_head.tp_rank,
+            tp_size=self.mapping.lm_head.tp_size,
+            tp_group=self.mapping.lm_head.tp_group,
             attn_tp_size=self.mapping.attn.tp_size,
-            dp_lm_head_tp=False,
+            dp_lm_head_tp=self.mapping.attn.has_dp and self.mapping.lm_head.has_tp,
         )
 
     prepare_dsa_topk_for_mtp_decode = staticmethod(_prepare_dsa_topk_for_mtp_decode)
@@ -175,6 +177,11 @@ class GlmMoeDsaForCausalLMNextN(DeepseekNextNWeights, GlmMoeDsaForCausalLM):
         # verify window and keeps the target's post-verify lengths for it; the
         # accepted prefix is never published here (the drafter's step loop
         # publishes it for the one-token steps that follow).
+        shard = (
+            ctx.query_shard
+            if ctx.query_shard is not None and ctx.query_shard.size > 1
+            else None
+        )
         with report_collective_sizing(ctx, ctx.bs, ctx.global_bs):
             hidden_states, _ = self.model(
                 input_ids,
@@ -182,35 +189,32 @@ class GlmMoeDsaForCausalLMNextN(DeepseekNextNWeights, GlmMoeDsaForCausalLM):
                 ctx,
                 captured_hidden_states=captured_hidden_states,
             )
-        shard = (
-            ctx.query_shard
-            if ctx.query_shard is not None and ctx.query_shard.size > 1
-            else None
-        )
-        logits_metadata = LogitsMetadata.from_forward_context(ctx)
-        if shard is not None and ctx.draft_narrowing is not None:
-            # The decoder already narrowed this rank's shard to its local
-            # sampled rows; gather them across the QCP group in request order
-            # so LogitsProcessor does not try to re-index a full local shard.
-            if hidden_states.shape[0] != shard.local_sampled_rows:
-                raise ValueError(
-                    f"query shard rank {shard.rank} narrowed NextN output holds "
-                    f"{hidden_states.shape[0]} rows, expected "
-                    f"{shard.local_sampled_rows}"
-                )
-            if shard.sampled_rows_total > 0:
-                gathered = token_all_gather_rows(
-                    hidden_states.contiguous(),
-                    self.mapping.attn.qcp_group,
-                    list(shard.sampled_rows_per_rank),
-                )
-                hidden_states = gathered.index_select(0, shard.sampled_to_request)
-            else:
-                hidden_states = hidden_states[:0]
-            logits_metadata = replace(logits_metadata, logits_rows_selected=True)
-        return self.logits_processor(
-            input_ids, hidden_states, self.lm_head, logits_metadata
-        )
+            # Keep the narrowed draft row counts active through the head
+            # exchange (required for dp_lm_head_tp on Step 0).
+            logits_metadata = LogitsMetadata.from_forward_context(ctx)
+            if shard is not None and ctx.draft_narrowing is not None:
+                # The decoder already narrowed this rank's shard to its local
+                # sampled rows; gather them across the QCP group in request order
+                # so LogitsProcessor does not try to re-index a full local shard.
+                if hidden_states.shape[0] != shard.local_sampled_rows:
+                    raise ValueError(
+                        f"query shard rank {shard.rank} narrowed NextN output holds "
+                        f"{hidden_states.shape[0]} rows, expected "
+                        f"{shard.local_sampled_rows}"
+                    )
+                if shard.sampled_rows_total > 0:
+                    gathered = token_all_gather_rows(
+                        hidden_states.contiguous(),
+                        self.mapping.attn.qcp_group,
+                        list(shard.sampled_rows_per_rank),
+                    )
+                    hidden_states = gathered.index_select(0, shard.sampled_to_request)
+                else:
+                    hidden_states = hidden_states[:0]
+                logits_metadata = replace(logits_metadata, logits_rows_selected=True)
+            return self.logits_processor(
+                input_ids, hidden_states, self.lm_head, logits_metadata
+            )
 
     def get_hot_token_id(self) -> None:
         return None

@@ -44,7 +44,10 @@ from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfi
 from tokenspeed.runtime.layers.quantization.mxfp4 import (
     preprocess_mxfp4_checkpoint_weights,
 )
-from tokenspeed.runtime.layers.vocab_parallel_embedding import ParallelLMHead
+from tokenspeed.runtime.layers.vocab_parallel_embedding import (
+    ParallelLMHead,
+    VocabParallelEmbedding,
+)
 from tokenspeed.runtime.model_loader.weight_utils import default_weight_loader
 from tokenspeed.runtime.models.deepseek_nextn import (
     DeepseekModelNextN,
@@ -223,6 +226,39 @@ class GlmMoeDsaForCausalLMNextN(DeepseekNextNWeights, GlmMoeDsaForCausalLM):
 
     def get_hot_token_id(self) -> None:
         return None
+
+    def set_embed_and_head(
+        self, embed: nn.Parameter | None, head: nn.Parameter | None
+    ) -> None:
+        if embed is not None:
+            cur = self.model.embed_tokens
+            if embed.shape != cur.weight.shape:
+                # Target DP models hold a replicated [padded_vocab, hidden]
+                # embedding while the draft defaults to TP-sharded weights.
+                # Rebuild a matching replicated VocabParallelEmbedding before
+                # sharing so embedding lookups never use stale TP offsets.
+                if (
+                    embed.ndim != 2
+                    or embed.shape[1] != cur.weight.shape[1]
+                    or embed.shape[0] < cur.org_vocab_size
+                ):
+                    raise ValueError(
+                        f"Incompatible shared embed_tokens shape {tuple(embed.shape)} "
+                        f"for draft embed_tokens (expected {tuple(cur.weight.shape)} "
+                        f"or replicated [{cur.org_vocab_size}+, {cur.weight.shape[1]}])"
+                    )
+                self.model.embed_tokens = VocabParallelEmbedding(
+                    embed.shape[0],
+                    embed.shape[1],
+                    org_num_embeddings=cur.org_vocab_size,
+                    params_dtype=embed.dtype,
+                    tp_rank=0,
+                    tp_size=1,
+                    tp_group=None,
+                )
+            self.model.embed_tokens.weight = embed
+        if head is not None:
+            self.lm_head.weight = head
 
     def checkpoint_weight_name_filter(self, name: str) -> bool:
         """Shard preselection for ``load_weights`` (see DefaultModelLoader).

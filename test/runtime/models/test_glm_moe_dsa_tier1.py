@@ -720,6 +720,202 @@ def test_nextn_keeps_draft_overlap_disabled(
 
 
 @pytest.mark.parametrize("vocab_size", [512, 500])
+
+
+# ---------------------------------------------------------------------------
+# NextN set_embed_and_head layout reconciliation (TP>1 embed fix)
+# ---------------------------------------------------------------------------
+
+
+def _make_nextn_draft_for_embed_share(
+    *,
+    vocab_size: int = 154880,
+    hidden_size: int = 8,
+    tp_rank: int = 0,
+    tp_size: int = 8,
+) -> GlmMoeDsaForCausalLMNextN:
+    """Build a lightweight CPU GlmMoeDsaForCausalLMNextN with real sharded embed & head."""
+    tp_group = tuple(range(tp_size))
+    draft = GlmMoeDsaForCausalLMNextN.__new__(GlmMoeDsaForCausalLMNextN)
+    nn.Module.__init__(draft)
+    draft.config = SimpleNamespace(vocab_size=vocab_size, hidden_size=hidden_size)
+    draft.mapping = Mapping(rank=tp_rank, world_size=tp_size, attn_tp_size=tp_size)
+    draft.model = nn.Module()
+    draft.model.embed_tokens = VocabParallelEmbedding(
+        vocab_size,
+        hidden_size,
+        params_dtype=torch.bfloat16,
+        tp_rank=tp_rank,
+        tp_size=tp_size,
+        tp_group=tp_group,
+    )
+    draft.lm_head = ParallelLMHead(
+        vocab_size,
+        hidden_size,
+        params_dtype=torch.bfloat16,
+        tp_rank=tp_rank,
+        tp_size=tp_size,
+        tp_group=tp_group,
+    )
+    return draft
+
+
+@pytest.mark.parametrize("tp_rank", [0, 1, 7])
+def test_nextn_set_embed_and_head_rebuilds_replicated_embed_for_tp8_draft(
+    monkeypatch: pytest.MonkeyPatch,
+    tp_rank: int,
+) -> None:
+    """TP8 draft bound to replicated [154880, H] target embed rebuilds to tp_size=1 with exact lookup."""
+    vocab_size, hidden_size, tp_size = 154880, 8, 8
+    shard_rows = vocab_size // tp_size  # 19360
+    draft = _make_nextn_draft_for_embed_share(
+        vocab_size=vocab_size, hidden_size=hidden_size, tp_rank=tp_rank, tp_size=tp_size
+    )
+    assert draft.model.embed_tokens.tp_size == tp_size
+    assert draft.model.embed_tokens.weight.shape == (shard_rows, hidden_size)
+
+    # Distinct per-row values so id vs (id % 19360) is unambiguously distinguishable.
+    row_vals = torch.arange(vocab_size, dtype=torch.float32).unsqueeze(1)
+    col_vals = torch.arange(hidden_size, dtype=torch.float32).unsqueeze(0) * 0.01
+    target_embed = nn.Parameter(
+        (row_vals + col_vals).to(torch.bfloat16), requires_grad=False
+    )
+    target_head = nn.Parameter(
+        torch.full((shard_rows, hidden_size), 3.0, dtype=torch.bfloat16),
+        requires_grad=False,
+    )
+
+    draft.set_embed_and_head(target_embed, target_head)
+
+    rebuilt = draft.model.embed_tokens
+    assert rebuilt.tp_size == 1
+    assert rebuilt.tp_rank == 0
+    assert rebuilt.tp_group is None
+    assert rebuilt.shard_indices.org_vocab_start_index == 0
+    assert rebuilt.shard_indices.org_vocab_end_index == vocab_size
+    assert rebuilt.weight is target_embed
+    assert draft.lm_head.weight is target_head
+
+    # Replicated embedding must run locally with zero TP or QCP collectives.
+    for op_name in ("all_reduce", "token_all_gather_rows", "token_reduce_scatter"):
+        monkeypatch.setattr(
+            vocab_parallel_embedding,
+            op_name,
+            lambda *_a, _op=op_name, **_kw: (_ for _ in ()).throw(
+                AssertionError(f"replicated embed_tokens must not invoke {_op}")
+            ),
+        )
+
+    ids = torch.tensor(
+        [0, shard_rows - 1, shard_rows, 42000, vocab_size - 1], dtype=torch.long
+    )
+    out = rebuilt(ids)
+    torch.testing.assert_close(out, target_embed[ids])
+    # Explicitly verify token_ids >= 19360 are NOT aliased to id % 19360.
+    high_ids = ids[2:]
+    assert not torch.equal(out[2:], target_embed[high_ids % shard_rows])
+
+    # Also safe under QCP (query_shard passed) without triggering AG+RS.
+    plan = QueryShardPlan.from_forward(
+        total_tokens=ids.numel(),
+        input_lengths=[ids.numel()],
+        size=tp_size,
+        rank=tp_rank,
+        device="cpu",
+    )
+    local_ids = ids.index_select(0, plan.local_row_ids)
+    torch.testing.assert_close(
+        rebuilt(local_ids, query_shard=plan), target_embed[local_ids]
+    )
+
+    # Idempotent re-binding on the already-rebuilt module keeps the same module.
+    draft.set_embed_and_head(target_embed, target_head)
+    assert draft.model.embed_tokens is rebuilt
+    assert draft.model.embed_tokens.weight is target_embed
+
+
+def test_nextn_set_embed_and_head_keeps_matched_sharded_embed() -> None:
+    """When target embed already matches the draft's TP-sharded shape, no rebuild occurs."""
+    vocab_size, hidden_size, tp_size = 512, 8, 8
+    draft = _make_nextn_draft_for_embed_share(
+        vocab_size=vocab_size, hidden_size=hidden_size, tp_rank=3, tp_size=tp_size
+    )
+    orig_module = draft.model.embed_tokens
+    sharded_embed = nn.Parameter(
+        torch.ones((vocab_size // tp_size, hidden_size), dtype=torch.bfloat16),
+        requires_grad=False,
+    )
+    sharded_head = nn.Parameter(
+        torch.full((vocab_size // tp_size, hidden_size), 2.0, dtype=torch.bfloat16),
+        requires_grad=False,
+    )
+
+    draft.set_embed_and_head(sharded_embed, sharded_head)
+
+    assert draft.model.embed_tokens is orig_module
+    assert draft.model.embed_tokens.tp_size == tp_size
+    assert draft.model.embed_tokens.tp_rank == 3
+    assert draft.model.embed_tokens.weight is sharded_embed
+    assert draft.lm_head.weight is sharded_head
+
+
+@pytest.mark.parametrize("bad_shape", [(128, 8), (512, 4), (1024, 8)])
+def test_nextn_set_embed_and_head_rejects_unexpected_embed_shape_atomically(
+    bad_shape: tuple[int, int],
+) -> None:
+    """Unexpected embed shapes raise ValueError without mutating embed_tokens or lm_head."""
+    draft = _make_nextn_draft_for_embed_share(
+        vocab_size=512, hidden_size=8, tp_rank=0, tp_size=8
+    )
+    orig_module = draft.model.embed_tokens
+    orig_embed_weight = orig_module.weight
+    orig_head_weight = draft.lm_head.weight
+    bad_embed = nn.Parameter(
+        torch.zeros(bad_shape, dtype=torch.bfloat16), requires_grad=False
+    )
+    new_head = nn.Parameter(
+        torch.ones((64, 8), dtype=torch.bfloat16), requires_grad=False
+    )
+
+    with pytest.raises(ValueError, match="Cannot share target embed"):
+        draft.set_embed_and_head(bad_embed, new_head)
+
+    assert draft.model.embed_tokens is orig_module
+    assert draft.model.embed_tokens.weight is orig_embed_weight
+    assert draft.lm_head.weight is orig_head_weight
+
+
+def test_nextn_set_embed_and_head_handles_none_arguments_and_v32_inheritance() -> None:
+    """head=None leaves lm_head intact; embed=None raises ValueError; V3.2 inherits the override."""
+    assert (
+        DeepseekV32ForCausalLMNextN.set_embed_and_head
+        is GlmMoeDsaForCausalLMNextN.set_embed_and_head
+    )
+
+    draft = _make_nextn_draft_for_embed_share(
+        vocab_size=512, hidden_size=8, tp_rank=2, tp_size=8
+    )
+    orig_head_weight = draft.lm_head.weight
+    replicated_embed = nn.Parameter(
+        torch.ones((512, 8), dtype=torch.bfloat16), requires_grad=False
+    )
+
+    # head=None binds embed and leaves lm_head.weight untouched.
+    draft.set_embed_and_head(replicated_embed, None)
+    assert draft.model.embed_tokens.tp_size == 1
+    assert draft.model.embed_tokens.weight is replicated_embed
+    assert draft.lm_head.weight is orig_head_weight
+
+    # embed=None fails loudly (NextN skips loading checkpoint embed_tokens) without mutating lm_head.
+    new_head = nn.Parameter(
+        torch.full((64, 8), 5.0, dtype=torch.bfloat16), requires_grad=False
+    )
+    with pytest.raises(ValueError, match="not a pipeline-capable draft"):
+        draft.set_embed_and_head(None, new_head)
+    assert draft.model.embed_tokens.weight is replicated_embed
+    assert draft.lm_head.weight is orig_head_weight
+
+
 @pytest.mark.parametrize(
     (
         "attn_dp_size",

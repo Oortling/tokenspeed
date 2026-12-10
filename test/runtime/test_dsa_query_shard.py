@@ -228,6 +228,7 @@ def test_the_plan_groups_requests_and_slices_this_ranks_queries(rank):
     assert [g.requests for g in meta.groups] == [slice(0, 1), slice(1, 3)]
     assert [g.rows for g in meta.groups] == [6, 10]
     assert [g.row_base for g in meta.groups] == [0, 6]
+    assert [g.max_history_len for g in meta.groups] == [6, 5]
     # Balanced history groups contain span rows 0-3 and 4-9; each rank's
     # zigzag rows remain ascending within their request groups.
     local = plan.local_row_ids.tolist()

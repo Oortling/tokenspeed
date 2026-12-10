@@ -237,6 +237,8 @@ class QueryShardHistoryGroup:
             slice of the rank's shard rows (a rank's rows are in request
             order, so a request range is one run of them).
         gather: How the group's rows split over the page owners.
+        max_history_len: Maximum history length among ``requests`` in this
+            group (identical across all QCP ranks), or ``None`` if unset.
     """
 
     requests: slice
@@ -244,6 +246,7 @@ class QueryShardHistoryGroup:
     rows: int
     local_query: slice
     gather: HistoryGatherPlan
+    max_history_len: int | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1871,10 +1874,11 @@ class DSABackend(PagedAttentionBackend):
                 rows += history_lens[last]
             requests = slice(first, last + 1)
             local_rows = sum(plan.local_rows_per_request[requests])
+            max_history_len = max(history_lens[requests])
             virtual_slots = build_prefill_kv_workspace_slots(
                 page_table=page_table[requests],
                 seq_lens=seq_lens[requests],
-                max_seq_len=max(history_lens[requests]),
+                max_seq_len=max_history_len,
                 page_size=self.kernel_page_size,
                 device=page_table.device,
                 num_tokens=rows,
@@ -1891,6 +1895,7 @@ class DSABackend(PagedAttentionBackend):
                     rows=rows,
                     local_query=slice(local_start, local_start + local_rows),
                     gather=gather,
+                    max_history_len=max_history_len,
                 )
             )
             local_start += local_rows

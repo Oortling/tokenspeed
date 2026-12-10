@@ -3144,3 +3144,116 @@ def test_glm_moe_dsa_dp2_tp2_lmhead_tp4_dist_argmax_gloo(tmp_path) -> None:
         nprocs=_GLOO_WORLD,
         join=True,
     )
+
+
+def test_qcp_short_history_group_skips_index_k_gather_rank_consistently(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Short QCP history groups (max_history_len <= topk) skip gather_history_index_k on all ranks."""
+    from tokenspeed.runtime.layers.attention.backends.paged.dsa import (
+        DSABackend,
+        DSAQueryShardMetadata,
+        QueryShardHistoryGroup,
+        balanced_group_rows,
+    )
+
+    # Confirm a mixed long+short batch splits into a long group and a short group.
+    assert balanced_group_rows([1_048_500, 2_048], 1_048_576) == 1_048_500
+
+    attn = GlmMoeDsaAttention.__new__(GlmMoeDsaAttention)
+    nn.Module.__init__(attn)
+    attn.attn_mqa = SimpleNamespace(layer_id=0)
+    attn.index_topk = 4
+    attn.index_query_fp8 = False
+    attn.index_query_mxfp4 = False
+    attn.indexer_logits_dtype = torch.float32
+    attn.indexer = SimpleNamespace(weights_softmax_scale=1.0)
+
+    # Group 0: long request (history 10 > topk=4).
+    # Group 1: two short requests of length 3 each (rows=6 > topk=4, but
+    # max_history_len=3 <= topk=4 so every request in Group 1 fits in topk).
+    gathered_groups: list[slice] = []
+    topk_calls: list[int] = []
+
+    def fake_prefill_topk(_q, _w, _slots, starts, ends, *_a, out, lens_out, **_kw):
+        topk_calls.append(int(starts.numel()))
+        out.fill_(1)
+        lens_out.fill_(4)
+        return out, lens_out
+
+    monkeypatch.setattr(glm5, "dsa_prefill_topk", fake_prefill_topk)
+    monkeypatch.setitem(global_server_args_dict, "numerics", "auto")
+    monkeypatch.setitem(global_server_args_dict, "dsa_slot_order", "none")
+
+    pool = SimpleNamespace(index_k_page_size=64, index_k_format="bf16")
+
+    def _run_rank(*, group1_local_query: slice, num_local: int):
+        gathered_groups.clear()
+        topk_calls.clear()
+        backend = DSABackend.__new__(DSABackend)
+        backend._identity_workspace_slots_cell = [None]
+        backend._workspace_memory_saver = None
+        groups = (
+            QueryShardHistoryGroup(
+                requests=slice(0, 1),
+                row_base=0,
+                rows=10,
+                local_query=slice(0, 2),
+                gather=SimpleNamespace(),
+                max_history_len=10,
+            ),
+            QueryShardHistoryGroup(
+                requests=slice(1, 3),
+                row_base=10,
+                rows=6,
+                local_query=group1_local_query,
+                gather=SimpleNamespace(),
+                max_history_len=3,
+            ),
+        )
+        backend.query_shard_metadata = DSAQueryShardMetadata(
+            plan=SimpleNamespace(), groups=groups
+        )
+        backend.gather_history_index_k = lambda _lid, _pool, g: (
+            gathered_groups.append(g.requests)
+            or (torch.zeros((g.rows, 4), dtype=torch.bfloat16), None)
+        )
+        ctx = SimpleNamespace(attn_backend=backend, token_to_kv_pool=pool)
+        indexer_output = SimpleNamespace(
+            query=torch.zeros((num_local, 2, 4), dtype=torch.bfloat16),
+            weights=torch.zeros((num_local, 2), dtype=torch.float32),
+            query_proj=None,
+        )
+        row_starts = torch.tensor([0, 0, 10, 13][:num_local], dtype=torch.int32)
+        row_ends = torch.tensor([6, 10, 13, 15][:num_local], dtype=torch.int32)
+        cand_cpu = (row_ends - row_starts).to(torch.int32)
+        return attn._compute_prefill_topk_indices_query_shard(
+            indexer_output=indexer_output,
+            ctx=ctx,
+            seq_lens=torch.tensor([10, 3, 3], dtype=torch.int32),
+            row_starts=row_starts,
+            row_ends=row_ends,
+            candidate_lens_cpu=cand_cpu,
+            kv_seq_lens=torch.tensor([10, 3, 3], dtype=torch.int32),
+            max_seq_len=10,
+            num_prefill_tokens=num_local,
+            topk=4,
+            row_requests=torch.tensor([0, 0, 1, 2][:num_local], dtype=torch.int32),
+        )
+
+    # Rank with local queries in both Group 0 and Group 1: only Group 0 gathers.
+    res = _run_rank(group1_local_query=slice(2, 4), num_local=4)
+    assert gathered_groups == [slice(0, 1)]
+    assert topk_calls == [2]
+    assert torch.equal(
+        res.workspace_indices[2:],
+        torch.tensor([[10, 11, 12, -1], [13, 14, -1, -1]], dtype=torch.int32),
+    )
+    assert torch.equal(res.topk_lens[2:], torch.tensor([3, 2], dtype=torch.int32))
+
+    # Peer rank with empty local_query in Group 1: also gathers ONLY Group 0
+    # so collective participation remains 100% rank-consistent.
+    res_empty = _run_rank(group1_local_query=slice(2, 2), num_local=2)
+    assert gathered_groups == [slice(0, 1)]
+    assert topk_calls == [2]
+    assert res_empty.workspace_indices.shape == (2, 4)

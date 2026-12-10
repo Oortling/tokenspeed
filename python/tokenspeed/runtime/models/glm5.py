@@ -1179,8 +1179,10 @@ class GlmDsaSparseAttentionMixin:
         """Query-sharded prefill top-k over gathered history index-K groups.
 
         Every rank joins ``gather_history_index_k`` for each request group in
-        ``ctx.attn_backend.require_query_shard_metadata().groups`` (including
-        ranks with empty ``group.local_query``) and emits global
+        ``ctx.attn_backend.require_query_shard_metadata().groups`` whose
+        ``max_history_len`` exceeds ``topk`` (including ranks with empty
+        ``group.local_query``; short groups whose every request fits in
+        ``topk`` skip the collective uniformly on all ranks) and emits global
         history-workspace row indices consumed directly by
         ``DSABackend._forward_sharded_sparse_prefill``.
         """
@@ -1219,10 +1221,21 @@ class GlmDsaSparseAttentionMixin:
         topk_lens = torch.zeros(num_prefill_tokens, dtype=torch.int32, device=device)
 
         for group in meta.groups:
+            rows = group.local_query
+            # Group-level max_history_len is identical across QCP ranks: when
+            # every request in the group fits within topk, all ranks skip the
+            # index-K gather together and select every causal candidate.
+            if group.max_history_len is not None and group.max_history_len <= topk:
+                if rows.stop > rows.start:
+                    selected, selected_lens = _select_every_candidate(
+                        row_starts[rows], row_ends[rows], topk
+                    )
+                    workspace_indices[rows] = selected
+                    topk_lens[rows] = selected_lens
+                continue
             keys, scales = ctx.attn_backend.gather_history_index_k(
                 self.attn_mqa.layer_id, pool, group
             )
-            rows = group.local_query
             if rows.stop <= rows.start:
                 continue
             group_cand_cpu = candidate_lens_cpu[rows]

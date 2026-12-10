@@ -2605,11 +2605,12 @@ def test_dsa_backend_identity_workspace_slots_cache_and_reuse(
     assert backend._identity_workspace_slots is fake_buf
 
 
-def test_dsa_backend_identity_workspace_slots_shared_with_draft_and_cleared_on_rebind() -> (
-    None
-):
-    """Target/draft share identity_workspace_slots, allocate inside workspace region, and clear on rebind."""
+def test_dsa_backend_identity_workspace_slots_shared_with_draft_and_cleared_on_rebind(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """QCP preallocates budgeted identity_slots once, shares with draft, and drops old buffer before fallback growth."""
     import gc
+    import weakref
     from contextlib import contextmanager
 
     from tokenspeed.runtime.layers.attention.backends.paged import dsa as dsa_mod
@@ -2643,43 +2644,68 @@ def test_dsa_backend_identity_workspace_slots_shared_with_draft_and_cleared_on_r
 
     target = _make_stub_leaf()
     draft = _make_stub_leaf()
-    target.preallocate_history_gather_workspace(max_model_len=128)
+    allocated_bytes = target.preallocate_history_gather_workspace(max_model_len=128)
     workspace = target.history_gather_workspace()
     assert workspace is not None
+    assert workspace.identity_slots is not None
+    assert workspace.identity_slots.shape == (128,)
+    assert workspace.identity_slots.dtype == torch.int64
+    assert allocated_bytes == workspace.nbytes
+    assert allocated_bytes == (
+        workspace.kv.nbytes + workspace.index_k.nbytes + workspace.identity_slots.nbytes
+    )
     ws_key = id(workspace)
     draft.adopt_history_gather_workspace(workspace)
 
-    # Target and draft share the exact same backing storage and grow it together
-    # inside the memory saver's persistent workspace region.
+    # Normal QCP path: target and draft reuse the preallocated workspace buffer
+    # with zero lazy allocations or growth.
     t_slots = target.identity_workspace_slots(64, "cpu")
-    d_slots = draft.identity_workspace_slots(32, "cpu")
-    assert d_slots.data_ptr() == t_slots.data_ptr()
-    assert torch.equal(d_slots, torch.arange(32, dtype=torch.int64))
+    d_slots = draft.identity_workspace_slots(128, "cpu")
+    assert t_slots.data_ptr() == workspace.identity_slots.data_ptr()
+    assert d_slots.data_ptr() == workspace.identity_slots.data_ptr()
+    assert torch.equal(d_slots, torch.arange(128, dtype=torch.int64))
+    assert recorded_regions == []
+
+    # Fallback growth above workspace.rows allocates inside the persistent
+    # workspace region and shares the grown buffer across target and draft.
+    d_grown = draft.identity_workspace_slots(256, "cpu")
+    t_after_grow = target.identity_workspace_slots(192, "cpu")
+    assert t_after_grow.data_ptr() == d_grown.data_ptr()
+    assert torch.equal(t_after_grow, torch.arange(192, dtype=torch.int64))
     assert recorded_regions == ["workspace"]
 
-    d_grown = draft.identity_workspace_slots(128, "cpu")
-    t_after_grow = target.identity_workspace_slots(96, "cpu")
-    assert t_after_grow.data_ptr() == d_grown.data_ptr()
-    assert torch.equal(t_after_grow, torch.arange(96, dtype=torch.int64))
-    assert recorded_regions == ["workspace", "workspace"]
-
-    # Rebinding the cache pool clears the cached slot buffer for both leaves,
-    # and the next call lazily re-allocates it cleanly.
+    # Rebinding the cache pool drops the oversized fallback buffer and restores
+    # the preallocated workspace identity_slots for both leaves.
     target._publish_cache_pool(SimpleNamespace())
-    assert target._identity_workspace_slots is None
-    assert draft._identity_workspace_slots is None
+    assert target._identity_workspace_slots is workspace.identity_slots
+    assert draft._identity_workspace_slots is workspace.identity_slots
     assert target._workspace_memory_saver is None
 
-    target._workspace_memory_saver = saver
-    reallocated = target.identity_workspace_slots(48, "cpu")
-    assert torch.equal(reallocated, torch.arange(48, dtype=torch.int64))
-    assert (
-        draft.identity_workspace_slots(16, "cpu").data_ptr() == reallocated.data_ptr()
-    )
-    assert recorded_regions == ["workspace", "workspace", "workspace"]
+    # Fallback growth on a standalone (non-preallocated) leaf releases the old
+    # buffer BEFORE torch.arange allocates its replacement (no double-live peak).
+    standalone = _make_stub_leaf()
+    standalone.identity_workspace_slots(64, "cpu")
+    old_ref = weakref.ref(standalone._identity_workspace_slots)
+    assert old_ref() is not None
+
+    real_arange = torch.arange
+    old_alive_during_alloc: list[bool] = []
+
+    def tracking_arange(*args, **kwargs):
+        old_alive_during_alloc.append(old_ref() is not None)
+        return real_arange(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "arange", tracking_arange)
+    grown = standalone.identity_workspace_slots(128, "cpu")
+    assert old_alive_during_alloc == [False]
+    assert torch.equal(grown, real_arange(128, dtype=torch.int64))
+
+    # Rebinding a standalone leaf clears its lazy slot buffer to None.
+    standalone._publish_cache_pool(SimpleNamespace())
+    assert standalone._identity_workspace_slots is None
 
     # Finalizer removes the weak workspace map entry once the workspace is collected.
-    del workspace, target, draft, t_slots, d_slots, d_grown, t_after_grow, reallocated
+    del workspace, target, draft, t_slots, d_slots, d_grown, t_after_grow
     gc.collect()
     assert ws_key not in dsa_mod._WORKSPACE_IDENTITY_SLOTS
 

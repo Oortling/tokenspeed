@@ -221,7 +221,11 @@ def test_the_history_gather_workspace_plan_follows_the_plane_format(index_k_form
     rows = 256  # context_len, already whole kernel pages of PREFIX
     assert dsa_history_gather_workspace_bytes(
         config, max_model_len=config.context_len
-    ) == rows * (spec.kv_cache_dim * 2 + index_k_row_bytes(HEAD_DIM, index_k_format))
+    ) == rows * (
+        spec.kv_cache_dim * 2
+        + index_k_row_bytes(HEAD_DIM, index_k_format)
+        + torch.int64.itemsize
+    )
 
 
 def _qcp_attn_config(spec: DSAConfig) -> AttnConfig:
@@ -262,9 +266,8 @@ def test_packed_qcp_history_budget_includes_scales_and_padding(
     )
     cell_bytes = row_bytes + index_k_row_bytes(HEAD_DIM, index_k_format)
     assert spec.cache_cell_size(config) == cell_bytes
-    assert (
-        dsa_history_gather_workspace_bytes(config, max_model_len=257)
-        == 320 * cell_bytes
+    assert dsa_history_gather_workspace_bytes(config, max_model_len=257) == 320 * (
+        cell_bytes + torch.int64.itemsize
     )
     fields = _config_layer_fields(
         config, prefix_granularity=PREFIX, layer_id=0, local_layer_id=0, occurrence=0

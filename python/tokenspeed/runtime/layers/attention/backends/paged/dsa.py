@@ -324,9 +324,9 @@ def _make_dense_leaf(
     raise RuntimeError(f"DSA backend does not support platform {platform.vendor!r}.")
 
 
-# Weakly keyed by id(HistoryGatherWorkspace) so a draft DSABackend adopting
-# the target's workspace shares the same lazy int64 identity-slot buffer
-# without expanding HistoryGatherWorkspace's accounted bytes or retaining it.
+# Weakly keyed by id(HistoryGatherWorkspace) so target and draft DSABackends
+# sharing a workspace also share one identity-slot cell (seeded from
+# workspace.identity_slots when preallocated, and shared on fallback growth).
 _WORKSPACE_IDENTITY_SLOTS: dict[int, list[torch.Tensor | None]] = {}
 
 
@@ -343,7 +343,7 @@ def _shared_identity_slots_cell(
     key = id(workspace)
     cell = _WORKSPACE_IDENTITY_SLOTS.get(key)
     if cell is None:
-        cell = [None]
+        cell = [workspace.identity_slots]
         _WORKSPACE_IDENTITY_SLOTS[key] = cell
         weakref.finalize(workspace, _release_workspace_identity_slots, key, cell)
     return cell
@@ -1013,6 +1013,7 @@ class DSABackend(PagedAttentionBackend):
             )
             kv = buffer[:kv_bytes].view(self.data_type).view(rows, self.kv_row_elements)
             index_k = buffer[: rows * row_bytes].view(rows, row_bytes)
+            identity_slots = None
         else:
             kv = torch.empty(
                 (rows, self.kv_row_elements), dtype=self.data_type, device=self.device
@@ -1020,8 +1021,13 @@ class DSABackend(PagedAttentionBackend):
             index_k = torch.empty(
                 (rows, row_bytes), dtype=torch.uint8, device=self.device
             )
+            identity_slots = torch.arange(rows, dtype=torch.int64, device=self.device)
         self._history_workspace = HistoryGatherWorkspace(
-            rows=rows, kv=kv, index_k=index_k, index_k_format=self.index_k_format
+            rows=rows,
+            kv=kv,
+            index_k=index_k,
+            index_k_format=self.index_k_format,
+            identity_slots=identity_slots,
         )
         self._identity_workspace_slots_cell = _shared_identity_slots_cell(
             self._history_workspace
@@ -1044,22 +1050,23 @@ class DSABackend(PagedAttentionBackend):
     ) -> torch.Tensor:
         """Return a cached ``int64`` ``[0, ..., rows - 1]`` tensor on ``device``.
 
-        Allocated lazily on QCP prefill inside the memory saver's persistent
-        ``workspace`` region and grown on demand so layers reuse a
-        zero-allocation prefix slice without pinning ordinary CUDA allocator
-        segments across memory release. Shared across target and draft leaves
-        adopting the same history workspace and cleared on cache-pool rebind.
+        Preallocated as part of the budgeted QCP :class:`HistoryGatherWorkspace`
+        so every QCP prefill layer (target and draft) reuses a zero-allocation
+        prefix slice. Falls back to a lazy allocation inside the memory saver's
+        persistent ``workspace`` region if no workspace buffer covers ``rows``
+        on ``device``.
         """
         target_device = torch.device(device)
         if target_device.type == "cuda" and target_device.index is None:
             target_device = torch.device("cuda", torch.cuda.current_device())
         buf = self._identity_workspace_slots
         if buf is None or buf.device != target_device or buf.numel() < rows:
-            # Release the old buffer before allocating a larger one so the
-            # allocator can reclaim it, and tag the allocation in the memory
-            # saver's persistent workspace region so release leaves zero bytes
-            # in ordinary CUDA allocator segments.
+            # Drop both the shared cell and this local reference before
+            # allocating a replacement so the old buffer can be reclaimed
+            # without double-live memory usage, and tag the allocation in the
+            # memory saver's persistent workspace region.
             self._identity_workspace_slots = None
+            buf = None
             saver = self._workspace_memory_saver
             if saver is None:
                 saver = TorchMemorySaverAdapter.create(
@@ -1330,7 +1337,11 @@ class DSABackend(PagedAttentionBackend):
         self.query_shard_metadata = None
         self.kvp_block_granularity = None
         self.kvp_virtual_block_count = None
-        self._identity_workspace_slots = None
+        self._identity_workspace_slots = (
+            None
+            if self._history_workspace is None
+            else self._history_workspace.identity_slots
+        )
         self._workspace_memory_saver = (
             cache_pool.arena.memory_saver_adapter
             if isinstance(cache_pool, CachePool)

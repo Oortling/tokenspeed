@@ -146,14 +146,16 @@ def dsa_history_gather_workspace_bytes(
 
     One whole history (``max_model_len`` rows, padded to kernel pages by
     :func:`dsa_history_gather_workspace_rows`) of latent rows in the KV cache
-    dtype plus index-K rows packed in the plane's own format
+    dtype, index-K rows packed in the plane's own format
     (:func:`index_k_row_bytes` of ``spec.index_k_format``: FP8 keys with
-    their scales, or bf16 keys); a KVP prefill over gathered histories
-    (:func:`dsa_kvp_history_prefill`) shares one buffer between the two, so
-    it holds the wider. The sharded extend arm gathers each request group's
-    history into it, so a request's history may never exceed the model
-    length. ``DSABackend.preallocate_history_gather_workspace`` allocates
-    exactly these bytes.
+    their scales, or bf16 keys), and ``int64`` identity workspace slots
+    (``[0, ..., rows - 1]``) reused by query-sharded prefill top-k; a KVP
+    prefill over gathered histories (:func:`dsa_kvp_history_prefill`) does not
+    use identity slots and shares one buffer between latent and index-K rows,
+    so it holds the wider of the two. The sharded extend arm gathers each
+    request group's history into it, so a request's history may never exceed
+    the model length. ``DSABackend.preallocate_history_gather_workspace``
+    allocates exactly these bytes.
     """
     spec = config.component(DSAConfig)
     if spec is None:
@@ -168,7 +170,7 @@ def dsa_history_gather_workspace_bytes(
     row_bytes = index_k_row_bytes(spec.index_head_dim, spec.index_k_format)
     if dsa_kvp_history_prefill(config):
         return rows * max(kv_bytes, row_bytes)
-    return rows * (kv_bytes + row_bytes)
+    return rows * (kv_bytes + row_bytes + torch.int64.itemsize)
 
 
 def dsa_kvp_history_prefill(config: AttnConfig) -> bool:

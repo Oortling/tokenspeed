@@ -585,7 +585,9 @@ def test_compact_index_k_preserves_qcp_workspace_and_heterogeneous_kvp_fields() 
     assert p_recipe.workspace_bytes() == dsa_history_gather_workspace_bytes(
         p_cfg, max_model_len=p_cfg.context_len
     )
-    assert p_recipe.workspace_bytes() == 256 * (_KV_CACHE_DIM * 2 + _INDEX_K_ROW_BYTES)
+    assert p_recipe.workspace_bytes() == 256 * (
+        _KV_CACHE_DIM * 2 + _INDEX_K_ROW_BYTES + torch.int64.itemsize
+    )
 
     p_fields = {f.field_id for _, fs in p_recipe.groups() for f in fs}
     d_fields = {f.field_id for _, fs in d_recipe.groups() for f in fs}

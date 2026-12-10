@@ -1006,7 +1006,7 @@ def test_the_workspace_reservation_matches_the_recipe_plan(
     def planned(rows):
         if history_prefill:
             return rows * max(KV_DIM * 2, row_bytes)
-        return rows * (KV_DIM * 2 + row_bytes)
+        return rows * (KV_DIM * 2 + row_bytes + torch.int64.itemsize)
 
     assert allocated == planned(rows)
     workspace = backend.history_gather_workspace()
@@ -1017,6 +1017,19 @@ def test_the_workspace_reservation_matches_the_recipe_plan(
     assert shared == history_prefill
     assert workspace.index_k.dtype == torch.uint8
     assert workspace.index_k_format == index_k_format
+    if history_prefill:
+        assert workspace.identity_slots is None
+    else:
+        assert workspace.identity_slots is not None
+        assert workspace.identity_slots.shape == (rows,)
+        assert workspace.identity_slots.dtype == torch.int64
+        assert torch.equal(
+            workspace.identity_slots, torch.arange(rows, dtype=torch.int64)
+        )
+        assert (
+            backend.identity_workspace_slots(rows, "cpu").data_ptr()
+            == workspace.identity_slots.data_ptr()
+        )
     # Without an override the plan follows the sparse kernels' fixed page.
     config = replace(config, kernel_page_size=None)
     assert dsa_history_gather_workspace_bytes(
@@ -1096,6 +1109,15 @@ def test_the_registry_allocates_the_workspace_once_and_the_draft_shares_it():
     assert workspace.rows == 38 and workspace.rows % PAGE == 0
     assert draft.history_gather_workspace() is workspace
     assert draft_router.history_gather_workspace() is workspace
+    assert workspace.identity_slots is not None
+    assert (
+        target.identity_workspace_slots(workspace.rows, "cpu").data_ptr()
+        == workspace.identity_slots.data_ptr()
+    )
+    assert (
+        draft.identity_workspace_slots(workspace.rows, "cpu").data_ptr()
+        == workspace.identity_slots.data_ptr()
+    )
     # Both leaves plan a sharded extend against it.
     for leaf in (target, draft):
         _init(leaf, _plan(0))

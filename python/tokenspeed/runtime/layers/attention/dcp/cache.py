@@ -92,12 +92,17 @@ class HistoryGatherWorkspace:
             (``configs.dsa.INDEX_K_FORMATS``), recorded as the allocating
             leaf named it; the leaf that adopts the workspace checks it
             against its own.
+        identity_slots: Optional ``[rows]`` ``int64`` identity slot map
+            (``[0, ..., rows - 1]``) preallocated for query-context-parallel
+            prefill top-k; ``None`` under a KVP prefill over gathered
+            histories.
     """
 
     rows: int
     kv: torch.Tensor
     index_k: torch.Tensor
     index_k_format: str
+    identity_slots: torch.Tensor | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -112,12 +117,27 @@ class HistoryGatherWorkspace:
                 f"{tuple(self.kv.shape)} / index_k {tuple(self.index_k.shape)} "
                 f"{self.index_k.dtype}"
             )
+        if self.identity_slots is not None and (
+            self.identity_slots.dim() != 1
+            or self.identity_slots.shape[0] != self.rows
+            or self.identity_slots.dtype != torch.int64
+        ):
+            raise ValueError(
+                f"history workspace of {self.rows} rows does not match "
+                f"identity_slots {tuple(self.identity_slots.shape)} "
+                f"{self.identity_slots.dtype}"
+            )
 
     @property
     def nbytes(self) -> int:
-        if self.kv.data_ptr() == self.index_k.data_ptr():
-            return max(self.kv.nbytes, self.index_k.nbytes)
-        return self.kv.nbytes + self.index_k.nbytes
+        total = (
+            max(self.kv.nbytes, self.index_k.nbytes)
+            if self.kv.data_ptr() == self.index_k.data_ptr()
+            else self.kv.nbytes + self.index_k.nbytes
+        )
+        if self.identity_slots is not None:
+            total += self.identity_slots.nbytes
+        return total
 
 
 @dataclass(frozen=True)

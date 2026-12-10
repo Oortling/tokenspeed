@@ -1041,6 +1041,9 @@ if platform.is_nvidia:
             use_deepseek_fp8_block_scale=True,
             enable_pdl=enable_pdl,
             expected_m=expected_m,
+            # DeepSeek FP8 block-scale ignores profile_ids in C++ (setRunnerProfiles);
+            # passing [-1, -1] bypasses AutoTuner.choose_one in both tune and eager modes.
+            profile_ids=[-1, -1],
         )[0]
 
     def _flashinfer_cutlass_sm90_fp8_moe_warmup(plan: dict, w: torch.nn.Module) -> None:

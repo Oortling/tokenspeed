@@ -908,7 +908,7 @@ class TestFlashInferCutlassSM90MoE(unittest.TestCase):
             self.assertEqual(opt_calls[0]["ep_size"], 8)
             self.assertEqual(opt_calls[0]["ep_rank"], 3)
             self.assertTrue(opt_calls[0]["use_deepseek_fp8_block_scale"])
-            self.assertNotIn("profile_ids", opt_calls[0])
+            self.assertEqual(opt_calls[0]["profile_ids"], [-1, -1])
 
         upstream_calls.clear()
         with (
@@ -957,6 +957,7 @@ class TestFlashInferCutlassSM90MoE(unittest.TestCase):
                 opt_calls[0]["activation_type"], self._fi_moe.ActivationType.SwigluBias
             )
             self.assertIs(opt_calls[0]["swiglu_limit"], w.swiglu_limit_t)
+            self.assertEqual(opt_calls[0]["profile_ids"], [-1, -1])
 
     def test_weight_preprocessor_sm90_prepare_on_cpu_vs_cuda(self) -> None:
         if not hasattr(self._fi_moe, "flashinfer_cutlass_sm90_fp8_moe_weights"):
@@ -1128,13 +1129,13 @@ class TestFlashInferCutlassSM90MoE(unittest.TestCase):
                     topk_ids=topk_ids,
                     enable_pdl=True,
                 )
-        # 8 warmup bucket calls (rows=1, profile_ids=[-1, -1]) + 1 actual apply call.
+        # 8 warmup bucket calls + 1 actual apply call, all passing profile_ids=[-1, -1].
         self.assertEqual(
             [b for b, r, _, _ in warmed if r == 1],
             [16, 31, 32, 48, 63, 64, 128, 256],
         )
         self.assertTrue(all(pids == [-1, -1] for _, r, _, pids in warmed if r == 1))
-        self.assertEqual(warmed[-1], (16, 16, True, None))
+        self.assertEqual(warmed[-1], (16, 16, True, [-1, -1]))
 
         # Fused SwiGLU shape (H=512, I=1024) warms both M=1 (fused) and M=257 (unfused)
         # for buckets < 32 when max_tokens > 256.
@@ -1251,8 +1252,8 @@ class TestFlashInferCutlassSM90MoE(unittest.TestCase):
                 self.assertTrue(all(pids == [-1, -1] for _, pids in seen_calls))
 
                 # Apply under kernel_warmup(enabled=True) + autotune(tune_mode=True)
-                # runs 8 warmup calls without choose_one, then leaves the real apply
-                # call's profile_ids unset (normal path unchanged).
+                # passes profile_ids=[-1, -1] for both the 8 warmup calls and the
+                # real apply call, invoking AutoTuner.choose_one 0 times.
                 self._fi_moe._sm90_fp8_moe_warmed_buckets.clear()
                 seen_calls.clear()
                 choose_calls.clear()
@@ -1269,12 +1270,28 @@ class TestFlashInferCutlassSM90MoE(unittest.TestCase):
                     topk_ids=topk_ids,
                 )
                 self.assertEqual(len(seen_calls), 9)
-                self.assertTrue(all(pids == [-1, -1] for _, pids in seen_calls[:8]))
-                self.assertEqual(seen_calls[-1], (16, None))
-                self.assertEqual(
-                    choose_calls,
-                    ["trtllm::fused_moe::gemm1", "trtllm::fused_moe::gemm2"],
+                self.assertTrue(all(pids == [-1, -1] for _, pids in seen_calls))
+                self.assertEqual(seen_calls[-1], (16, [-1, -1]))
+                self.assertEqual(choose_calls, [])
+
+            # Steady-state eager apply under autotune(tune_mode=False) also
+            # passes profile_ids=[-1, -1] and calls AutoTuner.choose_one 0 times.
+            seen_calls.clear()
+            choose_calls.clear()
+            with tuning_mod.autotune(
+                tune_mode=False, tuning_buckets=None, round_up=None
+            ):
+                self.assertFalse(_FakeAutoTuner.get().is_tuning_mode)
+                self._fi_moe.flashinfer_cutlass_sm90_fp8_moe_apply(
+                    {},
+                    x,
+                    w,
+                    router_logits,
+                    topk_weights=topk_weights,
+                    topk_ids=topk_ids,
                 )
+            self.assertEqual(seen_calls, [(16, [-1, -1])])
+            self.assertEqual(choose_calls, [])
 
     @unittest.skipUnless(
         _is_live_sm90(),
@@ -1410,6 +1427,195 @@ class TestFlashInferCutlassSM90MoE(unittest.TestCase):
             {}, x, w, router_logits, topk_weights=topk_weights, topk_ids=topk_ids
         )
         torch.testing.assert_close(graph_out, eager_after, atol=0, rtol=0)
+
+    @unittest.skipUnless(
+        _is_live_sm90(),
+        "Requires live SM90 Hopper GPU with FlashInfer 0.7.6 installed",
+    )
+    def test_live_sm90_gpu_apply_bypasses_autotuner_and_matches_omitted_profile_ids(
+        self,
+    ) -> None:
+        if not hasattr(self._fi_moe, "flashinfer_cutlass_sm90_fp8_moe_apply"):
+            self.skipTest(
+                "flashinfer_cutlass_sm90_fp8_moe_apply requires NVIDIA platform"
+            )
+        from flashinfer.autotuner import AutoTuner
+        import tokenspeed_kernel.ops.tuning as tuning_mod
+
+        num_experts, hidden_size, inter_size, top_k = 8, 256, 256, 2
+        gen = torch.Generator(device="cuda").manual_seed(2027)
+
+        w = torch.nn.Module()
+        w.w13_weight = torch.nn.Parameter(
+            (
+                torch.randn(
+                    (num_experts, 2 * inter_size, hidden_size),
+                    device="cuda",
+                    dtype=torch.bfloat16,
+                    generator=gen,
+                )
+                * 8.0
+            ).to(torch.float8_e4m3fn),
+            requires_grad=False,
+        )
+        w.w2_weight = torch.nn.Parameter(
+            (
+                torch.randn(
+                    (num_experts, hidden_size, inter_size),
+                    device="cuda",
+                    dtype=torch.bfloat16,
+                    generator=gen,
+                )
+                * 8.0
+            ).to(torch.float8_e4m3fn),
+            requires_grad=False,
+        )
+        w.w13_weight_scale_inv = torch.nn.Parameter(
+            torch.exp2(
+                torch.randint(
+                    -8,
+                    -3,
+                    (num_experts, 2 * inter_size // 128, hidden_size // 128),
+                    device="cuda",
+                    generator=gen,
+                ).float()
+            ),
+            requires_grad=False,
+        )
+        w.w2_weight_scale_inv = torch.nn.Parameter(
+            torch.exp2(
+                torch.randint(
+                    -8,
+                    -3,
+                    (num_experts, hidden_size // 128, inter_size // 128),
+                    device="cuda",
+                    generator=gen,
+                ).float()
+            ),
+            requires_grad=False,
+        )
+        w.ep_size = 1
+        w.ep_rank = 0
+        w.tp_size = 1
+        w.tp_rank = 0
+        w.top_k = top_k
+
+        self._fi_moe.flashinfer_cutlass_sm90_fp8_moe_weights({}, w)
+        self._fi_moe.flashinfer_cutlass_sm90_fp8_moe_apply._tokenspeed_warmup(
+            {"warmup_max_num_tokens": 64}, w
+        )
+
+        m = 16
+        x = (
+            torch.randn(
+                (m, hidden_size), device="cuda", dtype=torch.bfloat16, generator=gen
+            )
+            * 0.1
+        )
+        topk_ids = (
+            torch.arange(m * top_k, device="cuda", dtype=torch.int32).view(m, top_k)
+            % num_experts
+        )
+        topk_weights = torch.softmax(
+            torch.randn((m, top_k), device="cuda", dtype=torch.float32, generator=gen),
+            dim=-1,
+        )
+        router_logits = torch.zeros(
+            (m, num_experts), device="cuda", dtype=torch.float32
+        )
+
+        choose_calls: list[str] = []
+        orig_choose_one = AutoTuner.choose_one
+
+        def spy_choose_one(tuner_self, custom_op, *args, **kwargs):
+            choose_calls.append(custom_op)
+            return orig_choose_one(tuner_self, custom_op, *args, **kwargs)
+
+        with mock.patch.object(AutoTuner, "choose_one", new=spy_choose_one):
+            with tuning_mod.autotune(
+                tune_mode=True, tuning_buckets=None, round_up=None
+            ):
+                out_tune = self._fi_moe.flashinfer_cutlass_sm90_fp8_moe_apply(
+                    {},
+                    x,
+                    w,
+                    router_logits,
+                    topk_weights=topk_weights,
+                    topk_ids=topk_ids,
+                )
+            self.assertEqual(choose_calls, [])
+
+            with tuning_mod.autotune(
+                tune_mode=False, tuning_buckets=None, round_up=None
+            ):
+                out_eager = self._fi_moe.flashinfer_cutlass_sm90_fp8_moe_apply(
+                    {},
+                    x,
+                    w,
+                    router_logits,
+                    topk_weights=topk_weights,
+                    topk_ids=topk_ids,
+                )
+            self.assertEqual(choose_calls, [])
+
+            # CUDA Graph capture + replay must also succeed cleanly with 0 choose_one calls.
+            for _ in range(2):
+                self._fi_moe.flashinfer_cutlass_sm90_fp8_moe_apply(
+                    {},
+                    x,
+                    w,
+                    router_logits,
+                    topk_weights=topk_weights,
+                    topk_ids=topk_ids,
+                )
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                graph_out = self._fi_moe.flashinfer_cutlass_sm90_fp8_moe_apply(
+                    {},
+                    x,
+                    w,
+                    router_logits,
+                    topk_weights=topk_weights,
+                    topk_ids=topk_ids,
+                )
+            graph.replay()
+            torch.cuda.synchronize()
+            self.assertEqual(choose_calls, [])
+
+        # Bitwise parity vs calling the same SM90 kernel with profile_ids omitted.
+        moe_fn = self._fi_moe._get_sm90_fp8_moe(x.device)
+        expected_m = self._fi_moe._sm90_fp8_moe_expected_m(
+            num_tokens=m, top_k=top_k, num_local_experts=num_experts, ep_size=1
+        )
+        out_omitted = torch.empty_like(x)
+        with tuning_mod.autotune(tune_mode=False, tuning_buckets=None, round_up=None):
+            moe_fn(
+                output=out_omitted,
+                input=x,
+                token_selected_experts=topk_ids.to(torch.int),
+                token_final_scales=topk_weights,
+                fc1_expert_weights=w.w13_weight,
+                fc2_expert_weights=w.w2_weight,
+                output_dtype=x.dtype,
+                input_sf=None,
+                quant_scales=[w.w13_weight_scale_inv, w.w2_weight_scale_inv],
+                ep_size=1,
+                ep_rank=0,
+                tp_size=1,
+                tp_rank=0,
+                tune_max_num_tokens=self._fi_moe.get_autotune_max_num_tokens(),
+                activation_type=self._fi_moe.ActivationType.Swiglu,
+                swiglu_alpha=None,
+                swiglu_beta=None,
+                swiglu_limit=None,
+                use_deepseek_fp8_block_scale=True,
+                enable_pdl=False,
+                expected_m=expected_m,
+            )
+        torch.cuda.synchronize()
+        self.assertTrue(torch.equal(out_tune, out_omitted))
+        self.assertTrue(torch.equal(out_eager, out_omitted))
+        self.assertTrue(torch.equal(graph_out, out_omitted))
 
 
 if __name__ == "__main__":

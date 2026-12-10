@@ -190,7 +190,7 @@ def _select_every_candidate(
 
 def _active_query_shard(ctx: ForwardContext):
     """Return ``ctx.query_shard`` when query context parallelism is active (> 1 rank)."""
-    shard = ctx.query_shard
+    shard = getattr(ctx, "query_shard", None)
     return shard if shard is not None and shard.size > 1 else None
 
 

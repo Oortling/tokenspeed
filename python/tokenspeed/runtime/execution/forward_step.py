@@ -129,12 +129,66 @@ class DecodeLadderArgs:
     data_parallel_size: int
     disable_cuda_graph_padding: bool
     max_cudagraph_capture_size: int
+    attention_tp_size: int = 1
+    max_tokens_per_req: int = 1
+    deepep_low_latency_max_num_tokens_per_gpu: int | None = None
+
+
+def resolve_deepep_low_latency_capture_capacity(
+    all2all_backend: str | None,
+    deepep_mode: str | None,
+    low_latency_max_num_tokens_per_gpu: int | None,
+) -> int | None:
+    """Per-GPU DeepEP low-latency cap for decode graph ladders, or None."""
+    if all2all_backend == "deepep" and deepep_mode in ("auto", "low_latency"):
+        return low_latency_max_num_tokens_per_gpu
+    return None
+
+
+def _decode_ladder_max_tokens_per_req(
+    config: ModelExecutorConfig | DecodeLadderArgs,
+) -> int:
+    if isinstance(config, DecodeLadderArgs):
+        return max(int(config.max_tokens_per_req), 1)
+    tokens = config.spec_num_tokens if config.spec_algo is not None else 1
+    return max(int(tokens or 1), 1)
+
+
+def deepep_low_latency_max_capture_bs(
+    low_latency_max_num_tokens_per_gpu: int | None,
+    *,
+    attention_tp_size: int,
+    max_tokens_per_req: int,
+) -> int | None:
+    """Largest decode batch size whose per-GPU DeepEP dispatch fits low-latency.
+
+    During decode capture, ``CommManager.get_num_tokens`` scatters
+    ``bs * max_tokens_per_req`` rows across ``attention_tp_size`` ranks, so the
+    per-GPU dispatched count is ``ceil((bs * max_tokens_per_req) / attn_tp)``.
+    That stays within ``capacity`` iff
+    ``bs <= (capacity * attn_tp) // max_tokens_per_req``.
+    """
+    if low_latency_max_num_tokens_per_gpu is None:
+        return None
+    capacity = max(int(low_latency_max_num_tokens_per_gpu), 0)
+    attn_tp = max(int(attention_tp_size), 1)
+    width = max(int(max_tokens_per_req), 1)
+    return (capacity * attn_tp) // width
 
 
 def get_batch_sizes_to_capture(config: ModelExecutorConfig | DecodeLadderArgs):
     capture_bs = config.cudagraph_capture_sizes
     max_bs = config.max_num_seqs // max(config.data_parallel_size, 1)
     effective_max = min(config.max_cudagraph_capture_size, max_bs)
+    ll_max_bs = deepep_low_latency_max_capture_bs(
+        config.deepep_low_latency_max_num_tokens_per_gpu,
+        attention_tp_size=config.attention_tp_size,
+        max_tokens_per_req=_decode_ladder_max_tokens_per_req(config),
+    )
+    if ll_max_bs is not None:
+        effective_max = min(effective_max, ll_max_bs)
+    if effective_max <= 0:
+        return []
 
     if capture_bs is None:
         if config.disable_cuda_graph_padding:
@@ -147,6 +201,9 @@ def get_batch_sizes_to_capture(config: ModelExecutorConfig | DecodeLadderArgs):
         if effective_max > capture_bs[-1]:
             capture_bs += list(range(capture_bs[-1] + stride, effective_max, stride))
             capture_bs.append(effective_max)
+
+    if not capture_bs:
+        return []
 
     if max(capture_bs) > max_bs:
         capture_bs = list(sorted(set(capture_bs + [max_bs - 1] + [max_bs])))
@@ -460,11 +517,12 @@ class ForwardStepRunner:
         self.grammar_backend = config.grammar_backend
         self.capture_bs = get_batch_sizes_to_capture(config)
         # Two distinct maxima: graphs exist only for the capture ladder
-        # (bounded by max_cudagraph_capture_size), but the persistent decode
-        # buffers cover every decode batch this rank can serve, so a decode
-        # above the ladder runs the same refresh path with no graph — the
-        # ladder is a performance subset, never a capacity limit.
-        self.max_capture_bs = max(self.capture_bs)
+        # (bounded by max_cudagraph_capture_size and any DeepEP low-latency
+        # per-GPU token capacity), but the persistent decode buffers cover
+        # every decode batch this rank can serve, so a decode above the ladder
+        # runs the same refresh path with no graph — the ladder is a
+        # performance subset, never a capacity limit.
+        self.max_capture_bs = max(self.capture_bs, default=0)
         self.max_decode_bs = max(
             config.max_num_seqs // max(config.data_parallel_size, 1),
             self.max_capture_bs,
@@ -476,14 +534,19 @@ class ForwardStepRunner:
         self.dp_size = config.data_parallel_size
         self.world_size = config.world_size
         # User intent (enforce_eager), a backend-declared restriction
-        # (resolve_cuda_graph_support in ModelExecutor), or a role with no
-        # decode step to capture: the prefill role of a disaggregated
-        # deployment runs extend forwards only, and its verify-width-1
-        # attention configuration has no verify scratch for a DECODE-shaped
-        # dummy anyway. The unified refresh still serves eager decode either
-        # way; the prefill graph is gated separately (PrefillGraph.disable).
+        # (resolve_cuda_graph_support in ModelExecutor), an empty capture
+        # ladder (e.g. DeepEP low-latency capacity below one request's tokens),
+        # or a role with no decode step to capture: the prefill role of a
+        # disaggregated deployment runs extend forwards only, and its
+        # verify-width-1 attention configuration has no verify scratch for a
+        # DECODE-shaped dummy anyway. The unified refresh still serves eager
+        # decode either way; the prefill graph is gated separately
+        # (PrefillGraph.disable).
         self.disable = (
-            config.enforce_eager or not decode_graph_supported or config.prefill_only
+            config.enforce_eager
+            or not decode_graph_supported
+            or config.prefill_only
+            or not self.capture_bs
         )
         # Backends alias their cache_seqlens buffer. Draft backend aliases
         # the drafter-owned draft_seq_lens to keep InputBuffers read-only.
@@ -1369,7 +1432,7 @@ class ForwardStepRunner:
         return (max_num_tokens + self.max_tokens_per_req - 1) // self.max_tokens_per_req
 
     def _can_use_graph(self, bs: int, ctx: ForwardContext) -> bool:
-        if self.disable:
+        if self.disable or not self.capture_bs:
             return False
         if not ctx.forward_mode.is_decode():
             return False

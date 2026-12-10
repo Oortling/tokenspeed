@@ -137,6 +137,7 @@ from tokenspeed.runtime.execution.forward_step import (
     get_batch_sizes_to_capture,
     get_is_capture_mode,
     get_is_cuda_graph_phase,
+    resolve_deepep_low_latency_capture_capacity,
 )
 from tokenspeed.runtime.layers.activation import SituAndMul
 from tokenspeed.runtime.layers.dense.fp8 import Fp8LinearMethod
@@ -1175,6 +1176,15 @@ def _decode_graph_rows() -> set[int]:
             data_parallel_size=args["mapping"].attn.dp_size,
             disable_cuda_graph_padding=args["disable_cuda_graph_padding"],
             max_cudagraph_capture_size=args["max_cudagraph_capture_size"],
+            attention_tp_size=args["mapping"].attn.tp_size,
+            max_tokens_per_req=per_request,
+            deepep_low_latency_max_num_tokens_per_gpu=(
+                resolve_deepep_low_latency_capture_capacity(
+                    args["all2all_backend"],
+                    args["deepep_mode"],
+                    args["low_latency_max_num_tokens_per_gpu"],
+                )
+            ),
         )
     )
     return {batch * per_request for batch in ladder}

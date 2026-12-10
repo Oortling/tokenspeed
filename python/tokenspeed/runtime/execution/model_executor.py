@@ -84,7 +84,11 @@ from tokenspeed.runtime.execution.forward_batch_info import (
     CaptureHiddenMode,
     ForwardMode,
 )
-from tokenspeed.runtime.execution.forward_step import ForwardStepRunner, freeze_gc
+from tokenspeed.runtime.execution.forward_step import (
+    ForwardStepRunner,
+    freeze_gc,
+    resolve_deepep_low_latency_capture_capacity,
+)
 from tokenspeed.runtime.execution.input_buffer import InputBuffers
 from tokenspeed.runtime.execution.memory_delta import MemoryDeltaObserver
 from tokenspeed.runtime.execution.model_runner import ModelRunner
@@ -526,6 +530,13 @@ class ModelExecutorConfig:
     dp_sampling: bool = False
     dp_sampling_min_bs: int | None = None
 
+    # Per-GPU DeepEP low-latency dispatch cap when all2all_backend == "deepep"
+    # and deepep_mode enables low-latency ("auto" or "low_latency"); None
+    # otherwise. Caps the decode CUDA graph ladder so capture never enters
+    # DeepEP normal dispatch (which host-syncs inside torch.cuda.graph) or
+    # overflows the low-latency buffer.
+    deepep_low_latency_max_num_tokens_per_gpu: int | None = None
+
     # ====== GRAMMAR =========
     # "none" disables all grammar handling; otherwise the backend name
     # (currently only "xgrammar" is implemented).
@@ -651,6 +662,13 @@ class ModelExecutorConfig:
             overlap_schedule_depth=overlap_schedule_depth,
             dp_sampling=server_args.dp_sampling,
             dp_sampling_min_bs=server_args.dp_sampling_min_bs,
+            deepep_low_latency_max_num_tokens_per_gpu=(
+                resolve_deepep_low_latency_capture_capacity(
+                    server_args.all2all_backend,
+                    server_args.deepep_mode,
+                    server_args.low_latency_max_num_tokens_per_gpu,
+                )
+            ),
             enable_nan_detection=server_args.enable_nan_detection,
             grammar_backend=server_args.grammar_backend,
             disable_capturable_grammar=server_args.disable_capturable_grammar,

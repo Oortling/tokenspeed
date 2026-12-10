@@ -193,6 +193,7 @@ def decode_graph_floors(server_args: ServerArgs) -> tuple[tuple[int, int], ...]:
     from tokenspeed.runtime.execution.forward_step import (
         DecodeLadderArgs,
         get_batch_sizes_to_capture,
+        resolve_deepep_low_latency_capture_capacity,
     )
 
     dp_size = server_args.mapping.attn.dp_size
@@ -205,6 +206,19 @@ def decode_graph_floors(server_args: ServerArgs) -> tuple[tuple[int, int], ...]:
             data_parallel_size=dp_size,
             disable_cuda_graph_padding=server_args.disable_cuda_graph_padding,
             max_cudagraph_capture_size=server_args.max_cudagraph_capture_size,
+            attention_tp_size=server_args.mapping.attn.tp_size,
+            max_tokens_per_req=(
+                server_args.speculative_num_draft_tokens
+                if server_args.speculative_algorithm
+                else 1
+            ),
+            deepep_low_latency_max_num_tokens_per_gpu=(
+                resolve_deepep_low_latency_capture_capacity(
+                    server_args.all2all_backend,
+                    server_args.deepep_mode,
+                    server_args.low_latency_max_num_tokens_per_gpu,
+                )
+            ),
         )
     )
     if server_args.disable_cuda_graph_padding:

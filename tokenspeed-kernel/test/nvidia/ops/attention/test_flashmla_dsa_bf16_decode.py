@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""SM90 lossless BF16 FlashMLA sparse decode, split-KV, and fast empty-row masking."""
+"""SM90 lossless BF16 FlashMLA/Triton sparse decode and fast empty-row masking."""
 
 from __future__ import annotations
 
@@ -153,169 +153,121 @@ def _make_mock_flash_mla_sparse_fwd(*, poison_empty: bool = False):
     return _mock_sparse_fwd, calls
 
 
-def test_choose_bf16_sparse_decode_splits_schedule() -> None:
+def test_prefer_triton_bf16_sparse_decode_crossover() -> None:
     prev = Platform.get()
     Platform.override(_H20_PLATFORM)
     try:
-        # H20-3e (78 SMs), 64 heads (1 CTA/token), topk=2048 -> single-wave integer
-        # splits minimizing 128-aligned WGMMA iterations (tie-broken to smallest s).
-        assert (
-            dsa_cuda._choose_bf16_sparse_decode_splits(
-                tokens=0, padded_heads=64, topk=2048
-            )
-            == 1
+        # Zero tokens, zero heads, or tiny topk never select Triton split-KV.
+        assert not dsa_cuda._prefer_triton_bf16_sparse_decode(
+            tokens=0, actual_heads=64, topk=2048
         )
-        assert (
-            dsa_cuda._choose_bf16_sparse_decode_splits(
-                tokens=1, padded_heads=64, topk=2048
-            )
-            == 16
+        assert not dsa_cuda._prefer_triton_bf16_sparse_decode(
+            tokens=4, actual_heads=0, topk=2048
         )
-        assert (
-            dsa_cuda._choose_bf16_sparse_decode_splits(
-                tokens=4, padded_heads=64, topk=2048
-            )
-            == 16
-        )
-        # T=5,6,7 stay at S=8 (256 slots = 2 WGMMA iters), avoiding S=11 bloat.
-        assert (
-            dsa_cuda._choose_bf16_sparse_decode_splits(
-                tokens=5, padded_heads=64, topk=2048
-            )
-            == 8
-        )
-        assert (
-            dsa_cuda._choose_bf16_sparse_decode_splits(
-                tokens=6, padded_heads=64, topk=2048
-            )
-            == 8
-        )
-        assert (
-            dsa_cuda._choose_bf16_sparse_decode_splits(
-                tokens=8, padded_heads=64, topk=2048
-            )
-            == 8
-        )
-        # T=10 stays at S=6 (384 slots = 3 WGMMA iters), avoiding S=7 bloat.
-        assert (
-            dsa_cuda._choose_bf16_sparse_decode_splits(
-                tokens=10, padded_heads=64, topk=2048
-            )
-            == 6
-        )
-        assert (
-            dsa_cuda._choose_bf16_sparse_decode_splits(
-                tokens=12, padded_heads=64, topk=2048
-            )
-            == 6
-        )
-        # T=14,15 stay at S=4 (512 slots = 4 WGMMA iters), avoiding S=5 bloat.
-        assert (
-            dsa_cuda._choose_bf16_sparse_decode_splits(
-                tokens=14, padded_heads=64, topk=2048
-            )
-            == 4
-        )
-        assert (
-            dsa_cuda._choose_bf16_sparse_decode_splits(
-                tokens=15, padded_heads=64, topk=2048
-            )
-            == 4
-        )
-        assert (
-            dsa_cuda._choose_bf16_sparse_decode_splits(
-                tokens=16, padded_heads=64, topk=2048
-            )
-            == 4
-        )
-        assert (
-            dsa_cuda._choose_bf16_sparse_decode_splits(
-                tokens=20, padded_heads=64, topk=2048
-            )
-            == 3
-        )
-        assert (
-            dsa_cuda._choose_bf16_sparse_decode_splits(
-                tokens=24, padded_heads=64, topk=2048
-            )
-            == 3
-        )
-        assert (
-            dsa_cuda._choose_bf16_sparse_decode_splits(
-                tokens=30, padded_heads=64, topk=2048
-            )
-            == 2
-        )
-        assert (
-            dsa_cuda._choose_bf16_sparse_decode_splits(
-                tokens=39, padded_heads=64, topk=2048
-            )
-            == 2
-        )
-        assert (
-            dsa_cuda._choose_bf16_sparse_decode_splits(
-                tokens=40, padded_heads=64, topk=2048
-            )
-            == 1
+        assert not dsa_cuda._prefer_triton_bf16_sparse_decode(
+            tokens=4, actual_heads=64, topk=32
         )
 
-        # Smaller topk respects 128-slot WGMMA step and non-pow2 splits.
-        assert (
-            dsa_cuda._choose_bf16_sparse_decode_splits(
-                tokens=1, padded_heads=64, topk=1024
+        # H20-3e (78 SMs), 64 heads (4 Triton 16-head blocks/token):
+        # tokens * 4 <= 78 <=> tokens <= 19 routes to Triton FP32 split-KV;
+        # tokens >= 20 routes to single-pass SM90 FlashMLA.
+        for tokens in (1, 6, 12, 18, 19):
+            assert dsa_cuda._prefer_triton_bf16_sparse_decode(
+                tokens=tokens, actual_heads=64, topk=2048
             )
-            == 8
+        for tokens in (20, 24, 36, 48, 96):
+            assert not dsa_cuda._prefer_triton_bf16_sparse_decode(
+                tokens=tokens, actual_heads=64, topk=2048
+            )
+
+        # 128 heads (8 blocks/token): tokens <= 9 -> Triton, tokens >= 10 -> FlashMLA.
+        assert dsa_cuda._prefer_triton_bf16_sparse_decode(
+            tokens=9, actual_heads=128, topk=2048
         )
-        assert (
-            dsa_cuda._choose_bf16_sparse_decode_splits(
-                tokens=24, padded_heads=64, topk=1024
-            )
-            == 3
-        )
-        assert (
-            dsa_cuda._choose_bf16_sparse_decode_splits(
-                tokens=1, padded_heads=64, topk=512
-            )
-            == 4
-        )
-        assert (
-            dsa_cuda._choose_bf16_sparse_decode_splits(
-                tokens=24, padded_heads=64, topk=512
-            )
-            == 2
-        )
-        assert (
-            dsa_cuda._choose_bf16_sparse_decode_splits(
-                tokens=1, padded_heads=64, topk=128
-            )
-            == 1
+        assert not dsa_cuda._prefer_triton_bf16_sparse_decode(
+            tokens=10, actual_heads=128, topk=2048
         )
 
-        # 128 heads doubles CTAs per token.
-        assert (
-            dsa_cuda._choose_bf16_sparse_decode_splits(
-                tokens=4, padded_heads=128, topk=2048
-            )
-            == 8
+        # 8 heads (1 block/token): tokens <= 78 -> Triton, tokens >= 79 -> FlashMLA.
+        assert dsa_cuda._prefer_triton_bf16_sparse_decode(
+            tokens=78, actual_heads=8, topk=512
         )
-        assert (
-            dsa_cuda._choose_bf16_sparse_decode_splits(
-                tokens=6, padded_heads=128, topk=2048
-            )
-            == 6
+        assert not dsa_cuda._prefer_triton_bf16_sparse_decode(
+            tokens=79, actual_heads=8, topk=512
         )
-        assert (
-            dsa_cuda._choose_bf16_sparse_decode_splits(
-                tokens=12, padded_heads=128, topk=2048
-            )
-            == 3
-        )
-        assert (
-            dsa_cuda._choose_bf16_sparse_decode_splits(
-                tokens=20, padded_heads=128, topk=2048
-            )
-            == 1
-        )
+
+        if dsa_cuda._HAS_FLASH_MLA:
+            from tokenspeed_kernel.ops.attention.dsa import triton as dsa_triton
+
+            triton_calls: list[dict] = []
+            mock_fwd, flash_calls = _make_mock_flash_mla_sparse_fwd(poison_empty=True)
+            kv = torch.randn((128, 576), dtype=torch.bfloat16)
+            sentinel = torch.zeros((19, 64, 512), dtype=torch.bfloat16)
+
+            def _fake_triton(**kw):
+                triton_calls.append(kw)
+                return sentinel
+
+            with (
+                mock.patch.object(
+                    dsa_triton, "triton_dsa_decode", side_effect=_fake_triton
+                ),
+                mock.patch.object(
+                    dsa_cuda, "flash_mla_sparse_fwd", side_effect=mock_fwd
+                ),
+            ):
+                # T=19 (<= 19) delegates to triton_dsa_decode with flattened 2D slots/1D lens.
+                res_small = dsa_cuda.flashmla_dsa_decode_bf16(
+                    q=torch.randn((19, 1, 64, 576), dtype=torch.bfloat16),
+                    kv_cache=kv,
+                    sparse_kv_cache=None,
+                    topk_slots=torch.full((19, 1, 512), 1, dtype=torch.int32),
+                    topk_lens=torch.full((19, 1), 16, dtype=torch.int32),
+                    max_seqlen_k=128,
+                    qk_nope_head_dim=128,
+                    kv_lora_rank=512,
+                    qk_rope_head_dim=64,
+                    softmax_scale=576**-0.5,
+                    page_size=64,
+                    q_len_per_req=1,
+                    kv_seq_lens=None,
+                    logit_cap=0.0,
+                    k_scale=1.0,
+                    return_lse=False,
+                    out=None,
+                    enable_pdl=False,
+                )
+                assert res_small is sentinel
+                assert len(triton_calls) == 1 and flash_calls == []
+                assert triton_calls[0]["topk_slots"].shape == (19, 512)
+                assert triton_calls[0]["topk_lens"].shape == (19,)
+
+                # T=20 (>= 20) runs single-pass flash_mla_sparse_fwd (s_q=20, topk=512).
+                triton_calls.clear()
+                res_large = dsa_cuda.flashmla_dsa_decode_bf16(
+                    q=torch.randn((20, 64, 576), dtype=torch.bfloat16),
+                    kv_cache=kv,
+                    sparse_kv_cache=None,
+                    topk_slots=torch.full((20, 512), 1, dtype=torch.int32),
+                    topk_lens=torch.full((20,), 16, dtype=torch.int32),
+                    max_seqlen_k=128,
+                    qk_nope_head_dim=128,
+                    kv_lora_rank=512,
+                    qk_rope_head_dim=64,
+                    softmax_scale=576**-0.5,
+                    page_size=64,
+                    q_len_per_req=1,
+                    kv_seq_lens=None,
+                    logit_cap=0.0,
+                    k_scale=1.0,
+                    return_lse=False,
+                    out=None,
+                    enable_pdl=False,
+                )
+                assert res_large.shape == (20, 64, 512)
+                assert triton_calls == []
+                assert len(flash_calls) == 1
+                assert flash_calls[0]["s_q"] == 20 and flash_calls[0]["topk"] == 512
     finally:
         Platform.override(prev)
 
@@ -546,17 +498,14 @@ def test_bf16_sparse_decode_and_prefill_cpu_parity_and_edge_cases() -> None:
         kv_4d = kv_2d.view(5, 64, 1, 576)
         scale = 1.0 / math.sqrt(576)
 
-        # Test power-of-2 splits (S=8 at T=5, S=4 at T=5/topk=512), non-power-of-2
-        # splits (S=3 at T=24, S=6 at T=12), and unsplit (T=40 -> 1 split) across
-        # small (8), exact (64), and multi-block (96) head counts.
-        for tokens, actual_heads, topk, expected_splits, expected_chunk_topk in (
-            (5, 8, 512, 4, 128),
-            (5, 64, 2048, 8, 256),
-            (12, 64, 2048, 6, 384),
-            (24, 64, 2048, 3, 768),
-            (24, 8, 512, 2, 256),
-            (4, 96, 512, 4, 128),
-            (40, 64, 512, 1, 512),
+        # Single-pass FlashMLA runs exact FP32 accumulation to the final BF16
+        # store across small (8), exact (64), and multi-block (96) head counts.
+        for tokens, actual_heads, topk in (
+            (5, 8, 512),
+            (12, 64, 2048),
+            (24, 64, 2048),
+            (4, 96, 512),
+            (40, 64, 512),
         ):
             q = torch.randn((tokens, actual_heads, 576), dtype=torch.bfloat16)
             slots = torch.full((tokens, topk), -1, dtype=torch.int32)
@@ -569,13 +518,11 @@ def test_bf16_sparse_decode_and_prefill_cpu_parity_and_edge_cases() -> None:
             # Row 2: nonzero length, but all -1 or out-of-bounds (>= s_kv).
             slots[2, 0] = -1
             slots[2, 1] = kv_slots + 5
-            # Row 3: exact boundary length > 128 across multiple splits.
+            # Row 3: exact boundary length > 128.
             span = min(topk, 260)
             slots[3, :span] = torch.arange(span, dtype=torch.int32) % kv_slots
             if tokens > 4:
                 slots[4, :3] = torch.tensor([5, 6, 7], dtype=torch.int32)
-            # Last row (when tokens > 5): full topk valid slots exercising max_split_len
-            # and non-uniform final-split tail (e.g. 704+704+640=2048 for S=3).
             if tokens > 5:
                 slots[-1, :] = torch.arange(topk, dtype=torch.int32) % kv_slots
             lengths = torch.full((tokens,), 10, dtype=torch.int32)
@@ -601,12 +548,11 @@ def test_bf16_sparse_decode_and_prefill_cpu_parity_and_edge_cases() -> None:
                 k_scale=1.0,
                 return_lse=True,
                 out=None,
-                allow_split_kv=True,
                 op_label="BF16 sparse decode",
             )
             assert len(calls) == 1
-            assert calls[0]["s_q"] == tokens * expected_splits
-            assert calls[0]["topk"] == expected_chunk_topk
+            assert calls[0]["s_q"] == tokens
+            assert calls[0]["topk"] == topk
             ref_out, ref_lse = _reference_sparse_attention(
                 q, kv_2d, slots, lengths, scale, 512
             )
@@ -632,13 +578,12 @@ def test_bf16_sparse_decode_and_prefill_cpu_parity_and_edge_cases() -> None:
                 k_scale=1.0,
                 return_lse=False,
                 out=prealloc,
-                allow_split_kv=True,
                 op_label="BF16 sparse decode",
             )
             assert out_plain is prealloc
             torch.testing.assert_close(out_plain, out)
 
-        # 4D query + 4D out + topk_lens=None + non-contiguous out slice.
+        # 4D query + 4D out + topk_lens=None.
         q_4d = torch.randn((2, 3, 64, 576), dtype=torch.bfloat16)
         slots_6 = torch.full((6, 512), -1, dtype=torch.int32)
         slots_6[0, :5] = torch.tensor([1, 2, 3, 4, 5], dtype=torch.int32)
@@ -656,7 +601,6 @@ def test_bf16_sparse_decode_and_prefill_cpu_parity_and_edge_cases() -> None:
             k_scale=1.0,
             return_lse=True,
             out=out_4d,
-            allow_split_kv=True,
             op_label="BF16 sparse decode",
         )
         assert ret_4d is out_4d
@@ -668,7 +612,7 @@ def test_bf16_sparse_decode_and_prefill_cpu_parity_and_edge_cases() -> None:
         )
         torch.testing.assert_close(lse_4d, ref_lse_4d, atol=2e-3, rtol=2e-3)
 
-        # Prefill path (allow_split_kv=False) never splits and clamps topk_length.
+        # Clamped topk_length handling (negative and > topk lengths).
         calls.clear()
         raw_lens = torch.tensor([-3, 0, 5, 9999, 2, 1], dtype=torch.int32)
         pf_out, pf_lse = dsa_cuda._run_flashmla_sparse_bf16(
@@ -683,7 +627,6 @@ def test_bf16_sparse_decode_and_prefill_cpu_parity_and_edge_cases() -> None:
             k_scale=1.0,
             return_lse=True,
             out=None,
-            allow_split_kv=False,
             op_label="sparse prefill",
         )
         assert len(calls) == 1 and calls[0]["s_q"] == 6 and calls[0]["topk"] == 512
@@ -697,31 +640,29 @@ def test_bf16_sparse_decode_and_prefill_cpu_parity_and_edge_cases() -> None:
         torch.testing.assert_close(pf_out.float(), ref_pf.float(), atol=1e-2, rtol=1e-2)
         torch.testing.assert_close(pf_lse, ref_pf_lse, atol=2e-3, rtol=2e-3)
 
-        # Non-contiguous 3D out slice preserves identity and copies cleanly on both split & unsplit.
-        for allow_split in (True, False):
-            big_buf = torch.full((6, 128, 512), -7.0, dtype=torch.bfloat16)
-            out_slice = big_buf[:, ::2, :]
-            assert not out_slice.is_contiguous()
-            ret_slice = dsa_cuda._run_flashmla_sparse_bf16(
-                q=q_4d.reshape(6, 64, 576),
-                kv_cache=kv_2d,
-                topk_slots=slots_6,
-                topk_lens=None,
-                kv_lora_rank=512,
-                softmax_scale=scale,
-                page_size=64,
-                logit_cap=0.0,
-                k_scale=1.0,
-                return_lse=False,
-                out=out_slice,
-                allow_split_kv=allow_split,
-                op_label="BF16 sparse decode",
-            )
-            assert ret_slice is out_slice
-            torch.testing.assert_close(
-                out_slice.float(), ref_4d.float(), atol=1e-2, rtol=1e-2
-            )
-            assert (big_buf[:, 1::2, :] == -7.0).all()
+        # Non-contiguous 3D out slice preserves identity and leaves interleaved lanes untouched.
+        big_buf = torch.full((6, 128, 512), -7.0, dtype=torch.bfloat16)
+        out_slice = big_buf[:, ::2, :]
+        assert not out_slice.is_contiguous()
+        ret_slice = dsa_cuda._run_flashmla_sparse_bf16(
+            q=q_4d.reshape(6, 64, 576),
+            kv_cache=kv_2d,
+            topk_slots=slots_6,
+            topk_lens=None,
+            kv_lora_rank=512,
+            softmax_scale=scale,
+            page_size=64,
+            logit_cap=0.0,
+            k_scale=1.0,
+            return_lse=False,
+            out=out_slice,
+            op_label="BF16 sparse decode",
+        )
+        assert ret_slice is out_slice
+        torch.testing.assert_close(
+            out_slice.float(), ref_4d.float(), atol=1e-2, rtol=1e-2
+        )
+        assert (big_buf[:, 1::2, :] == -7.0).all()
 
         # Empty batch (tokens == 0) skips flash_mla_sparse_fwd completely.
         calls.clear()
@@ -740,7 +681,6 @@ def test_bf16_sparse_decode_and_prefill_cpu_parity_and_edge_cases() -> None:
             k_scale=1.0,
             return_lse=True,
             out=None,
-            allow_split_kv=True,
             op_label="BF16 sparse decode",
         )
         assert calls == []
@@ -748,92 +688,6 @@ def test_bf16_sparse_decode_and_prefill_cpu_parity_and_edge_cases() -> None:
     finally:
         dsa_cuda.flash_mla_sparse_fwd = prev_sparse_fwd
         Platform.override(prev_platform)
-
-
-def test_non_pow2_gpu_kernel_launch_contract() -> None:
-    """Verify Triton launch args (chunk_topk, runtime num_splits, bucketed NUM_SPLITS_PAD)."""
-
-    class _FakeCudaTensor(torch.Tensor):
-        @property
-        def is_cuda(self) -> bool:
-            return True
-
-    split_calls: list[tuple[tuple[int, ...], tuple, dict]] = []
-    merge_calls: list[tuple[tuple[int, ...], tuple, dict]] = []
-
-    class _Recorder:
-        def __init__(self, log: list) -> None:
-            self._log = log
-
-        def __getitem__(self, grid):
-            def _launch(*args, **kwargs):
-                self._log.append((grid, args, kwargs))
-
-            return _launch
-
-    prev_split = dsa_cuda._split_mask_sparse_slots_kernel
-    prev_merge = dsa_cuda._merge_sparse_splits_kernel
-    dsa_cuda._split_mask_sparse_slots_kernel = _Recorder(split_calls)
-    dsa_cuda._merge_sparse_splits_kernel = _Recorder(merge_calls)
-    try:
-        for tokens, topk, num_splits, expected_chunk, expected_pad in (
-            (24, 2048, 3, 768, 16),
-            (12, 2048, 6, 384, 16),
-            (5, 2048, 11, 256, 16),
-            (16, 2048, 4, 512, 16),
-            (4, 2048, 16, 128, 16),
-            (2, 2048, 17, 128, 32),
-        ):
-            split_calls.clear()
-            merge_calls.clear()
-            slots = torch.zeros((tokens, topk), dtype=torch.int32).as_subclass(
-                _FakeCudaTensor
-            )
-            lens = torch.full((tokens,), topk, dtype=torch.int32).as_subclass(
-                _FakeCudaTensor
-            )
-            split_slots, split_lens, split_empty = dsa_cuda._split_mask_sparse_slots(
-                slots, lens, num_splits=num_splits, kv_len=4096
-            )
-            assert split_slots.shape == (tokens * num_splits, expected_chunk)
-            assert split_lens.shape == (tokens * num_splits,)
-            assert split_empty.shape == (tokens * num_splits,)
-            assert len(split_calls) == 1
-            grid, args, kwargs = split_calls[0]
-            assert grid == (tokens * num_splits,)
-            assert args[6] == topk
-            assert args[7] == expected_chunk
-            assert args[8] == num_splits
-            assert "NUM_SPLITS" not in kwargs
-
-            po = torch.zeros(
-                (tokens * num_splits, 64, 512), dtype=torch.bfloat16
-            ).as_subclass(_FakeCudaTensor)
-            plse = torch.zeros(
-                (tokens * num_splits, 64), dtype=torch.float32
-            ).as_subclass(_FakeCudaTensor)
-            se = torch.zeros((tokens * num_splits,), dtype=torch.uint8).as_subclass(
-                _FakeCudaTensor
-            )
-            dsa_cuda._merge_sparse_splits(
-                po,
-                plse,
-                se,
-                tokens=tokens,
-                actual_heads=64,
-                num_splits=num_splits,
-                out=None,
-                return_lse=True,
-            )
-            assert len(merge_calls) == 1
-            m_grid, m_args, m_kwargs = merge_calls[0]
-            assert m_grid == (tokens * 64, 4)
-            assert m_args[13] == num_splits
-            assert "NUM_SPLITS" not in m_kwargs
-            assert m_kwargs["NUM_SPLITS_PAD"] == expected_pad
-    finally:
-        dsa_cuda._split_mask_sparse_slots_kernel = prev_split
-        dsa_cuda._merge_sparse_splits_kernel = prev_merge
 
 
 @pytest.mark.skipif(
@@ -853,6 +707,7 @@ def test_non_pow2_gpu_kernel_launch_contract() -> None:
         (12, 6, 2048),
         (16, 4, 2048),
         (24, 6, 2048),
+        (36, 6, 2048),
         (48, 4, 512),
     ],
 )
@@ -960,113 +815,63 @@ def test_sm90_gpu_bf16_sparse_decode_parity_and_cudagraph(
 
 
 @pytest.mark.skipif(
-    not torch.cuda.is_available(),
-    reason="CUDA GPU required for real Triton non-pow2 split-KV verification",
+    not (
+        torch.cuda.is_available()
+        and current_platform().is_nvidia
+        and current_platform().is_hopper
+        and dsa_cuda._HAS_FLASH_MLA
+    ),
+    reason="SM90 Hopper GPU with flash_mla required for BF16 cancellation regression",
 )
-@pytest.mark.parametrize("num_splits", [3, 6, 11])
-def test_cuda_non_pow2_split_merge_triton_poisoned_guard(num_splits: int) -> None:
-    """Launch real _split_mask_sparse_slots_kernel and _merge_sparse_splits_kernel
-    on CUDA for non-power-of-two split counts with poisoned trailing memory so
-    any missing in_split mask immediately surfaces as NaN/Inf corruption."""
-    torch.manual_seed(1600 + num_splits)
-    tokens, heads, d_v, topk, kv_len = 5, 16, 512, 2048, 4096
-    slots_cpu = torch.full((tokens, topk), -1, dtype=torch.int32)
-    slots_cpu[0, :700] = torch.arange(700, dtype=torch.int32)
-    slots_cpu[0, 17] = -1
-    slots_cpu[0, 700] = 99  # stale past length
-    slots_cpu[1, :32] = torch.arange(
-        32, dtype=torch.int32
-    )  # zero length -> all splits empty
-    slots_cpu[2, :8] = torch.tensor(
-        [-1, kv_len, kv_len + 3, -1, -1, -1, -1, -1], dtype=torch.int32
+@pytest.mark.parametrize("tokens", [6, 12, 19, 20, 24, 36, 48])
+def test_sm90_gpu_bf16_sparse_decode_preserves_fp32_cancellation(tokens: int) -> None:
+    """Both small-wave Triton FP32 split-KV and large-wave single-pass FlashMLA
+    keep FP32 accumulation until the final BF16 store (no BF16 partial rounding)."""
+    num_heads = 64
+    topk = 2048
+    page_size = 64
+    d_qk = 576
+    q = torch.zeros((tokens, num_heads, d_qk), device="cuda", dtype=torch.bfloat16)
+    kv = torch.zeros(
+        (topk // page_size, page_size, 1, d_qk), device="cuda", dtype=torch.bfloat16
     )
-    slots_cpu[3, :1300] = torch.arange(1300, dtype=torch.int32) % kv_len
-    slots_cpu[4, :] = torch.arange(topk, dtype=torch.int32) % kv_len
-    lens_cpu = torch.tensor([700, 0, 8, 1300, topk], dtype=torch.int32)
+    kv_flat = kv.view(topk, d_qk)
+    kv_flat[:512, 0] = 1.0
+    kv_flat[512:1024, 0] = 1.0 + 2.0**-7
+    kv_flat[1024:, 0] = -1.0
+    slots = (
+        torch.arange(topk, device="cuda", dtype=torch.int32)
+        .unsqueeze(0)
+        .expand(tokens, topk)
+        .contiguous()
+    )
+    lengths = torch.full((tokens,), topk, device="cuda", dtype=torch.int32)
 
-    sp_slots_g, sp_lens_g, sp_empty_g = dsa_cuda._split_mask_sparse_slots(
-        slots_cpu.cuda(), lens_cpu.cuda(), num_splits=num_splits, kv_len=kv_len
-    )
-    sp_slots_r, sp_lens_r, sp_empty_r = dsa_cuda._split_mask_sparse_slots(
-        slots_cpu, lens_cpu, num_splits=num_splits, kv_len=kv_len
-    )
-    assert torch.equal(sp_slots_g.cpu(), sp_slots_r)
-    assert torch.equal(sp_lens_g.cpu(), sp_lens_r)
-    assert torch.equal(sp_empty_g.cpu(), sp_empty_r)
-
-    # Place live partial buffers inside oversized allocations whose trailing guard
-    # rows (covered by NUM_SPLITS_PAD > NUM_SPLITS) are poisoned with NaN / +1e30 / 0.
-    total_rows = tokens * num_splits
-    guard_rows = 16
-    po_cpu = torch.randn((total_rows, heads, d_v), dtype=torch.bfloat16)
-    plse_cpu = torch.randn((total_rows, heads), dtype=torch.float32)
-    # Also poison legitimately empty splits (matching FlashMLA's +inf sentinel).
-    empty_mask = sp_empty_r != 0
-    po_cpu[empty_mask] = float("nan")
-    plse_cpu[empty_mask] = float("inf")
-
-    po_backing = torch.full(
-        (total_rows + guard_rows, heads, d_v),
-        float("nan"),
-        dtype=torch.bfloat16,
-        device="cuda",
-    )
-    plse_backing = torch.full(
-        (total_rows + guard_rows, heads),
-        1e30,
-        dtype=torch.float32,
-        device="cuda",
-    )
-    se_backing = torch.zeros(
-        (total_rows + guard_rows,), dtype=torch.uint8, device="cuda"
-    )
-    po_backing[:total_rows].copy_(po_cpu.cuda())
-    plse_backing[:total_rows].copy_(plse_cpu.cuda())
-    se_backing[:total_rows].copy_(sp_empty_g)
-
-    out_g, lse_g = dsa_cuda._merge_sparse_splits(
-        po_backing[:total_rows],
-        plse_backing[:total_rows],
-        se_backing[:total_rows],
-        tokens=tokens,
-        actual_heads=heads,
-        num_splits=num_splits,
-        out=None,
-        return_lse=True,
-    )
-    out_r, lse_r = dsa_cuda._merge_sparse_splits(
-        po_cpu,
-        plse_cpu,
-        sp_empty_r,
-        tokens=tokens,
-        actual_heads=heads,
-        num_splits=num_splits,
-        out=None,
-        return_lse=True,
-    )
-    assert not torch.isnan(out_g).any()
-    assert not torch.isnan(lse_g).any()
-    torch.testing.assert_close(out_g.cpu().float(), out_r.float(), atol=1e-2, rtol=1e-2)
-    torch.testing.assert_close(lse_g.cpu(), lse_r, atol=1e-4, rtol=1e-4)
-    # Empty rows (token 1 and 2) must be exact 0 and -inf.
-    assert not out_g[1].any() and not out_g[2].any()
-    assert torch.isneginf(lse_g[1]).all() and torch.isneginf(lse_g[2]).all()
-
-    out_plain = dsa_cuda._merge_sparse_splits(
-        po_backing[:total_rows],
-        plse_backing[:total_rows],
-        se_backing[:total_rows],
-        tokens=tokens,
-        actual_heads=heads,
-        num_splits=num_splits,
-        out=None,
+    out = dsa_decode(
+        q=q,
+        kv_cache=kv,
+        sparse_kv_cache=None,
+        topk_slots=slots,
+        topk_lens=lengths,
+        max_seqlen_k=topk,
+        qk_nope_head_dim=128,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        softmax_scale=192**-0.5,
+        page_size=page_size,
+        q_len_per_req=1,
         return_lse=False,
+        solution="flashmla",
+        slot_order="selection",
     )
-    torch.testing.assert_close(out_plain.cpu(), out_g.cpu())
+    expected = torch.full(
+        (tokens, num_heads), 0.001953125, device="cuda", dtype=torch.bfloat16
+    )
+    assert torch.equal(out[..., 0], expected)
 
 
-def test_dynamic_head_multiple_3d_fp8_slots_and_non_pow2_dv_block() -> None:
-    """Verify dynamic platform head multiple, 3D FP8 topk_slots, and pow2 block_d."""
+def test_dynamic_head_multiple_and_3d_fp8_slots() -> None:
+    """Verify dynamic platform head multiple and 3D FP8 topk_slots handling."""
     saved = Platform._instance
     try:
         Platform.override(_H20_PLATFORM)
@@ -1074,39 +879,7 @@ def test_dynamic_head_multiple_3d_fp8_slots_and_non_pow2_dv_block() -> None:
         Platform.override(_B200_PLATFORM)
         assert dsa_cuda._flashmla_sparse_prefill_head_multiple() == 128
     finally:
-        Platform._instance = saved
-
-    # _merge_sparse_splits rounds non-power-of-two d_v (e.g. 96) to pow2 BLOCK_D=128.
-    class _FakeCudaTensor(torch.Tensor):
-        @property
-        def is_cuda(self) -> bool:
-            return True
-
-    merge_calls: list[dict] = []
-
-    class _Recorder:
-        def __getitem__(self, grid):
-            def _launch(*args, **kwargs):
-                merge_calls.append({"grid": grid, "kwargs": kwargs})
-
-            return _launch
-
-    po = torch.zeros((4, 8, 96), dtype=torch.bfloat16).as_subclass(_FakeCudaTensor)
-    plse = torch.zeros((4, 8), dtype=torch.float32).as_subclass(_FakeCudaTensor)
-    se = torch.zeros((4,), dtype=torch.uint8).as_subclass(_FakeCudaTensor)
-    with mock.patch.object(dsa_cuda, "_merge_sparse_splits_kernel", _Recorder()):
-        dsa_cuda._merge_sparse_splits(
-            po,
-            plse,
-            se,
-            tokens=2,
-            actual_heads=8,
-            num_splits=2,
-            out=None,
-            return_lse=True,
-        )
-    assert len(merge_calls) == 1
-    assert merge_calls[0]["kwargs"]["BLOCK_D"] == 128
+        Platform.override(saved)
 
     # FP8 flashmla_dsa_decode accepts 3D [B, q_len, topk] topk_slots cleanly.
     if hasattr(dsa_cuda, "flashmla_dsa_decode"):
@@ -1161,11 +934,11 @@ def test_dynamic_head_multiple_3d_fp8_slots_and_non_pow2_dv_block() -> None:
     reason="CUDA GPU required for Triton no-recompile guard",
 )
 def test_sparse_helper_triton_kernels_do_not_recompile_across_runtime_shapes() -> None:
-    """Varying tokens, kv_len, and batch-derived num_splits trigger zero recompiles."""
+    """Varying tokens and kv_len trigger zero recompiles in empty-row masking helpers."""
     device = torch.device("cuda")
     topk, heads, d_v = 2048, 64, 512
 
-    def _run_once(tokens: int, kv_len: int, num_splits: int) -> None:
+    def _run_once(tokens: int, kv_len: int) -> None:
         slots = torch.randint(
             -1, kv_len + 2, (tokens, topk), dtype=torch.int32, device=device
         )
@@ -1176,42 +949,19 @@ def test_sparse_helper_triton_kernels_do_not_recompile_across_runtime_shapes() -
         res = torch.zeros((tokens, heads, d_v), dtype=torch.bfloat16, device=device)
         lse = torch.zeros((tokens, heads), dtype=torch.float32, device=device)
         dsa_cuda._finish_sparse_attention(res, lse, masked, None, True, empty=empty)
-        _, _, split_empty = dsa_cuda._split_mask_sparse_slots(
-            slots, lens, num_splits=num_splits, kv_len=kv_len
-        )
-        po = torch.zeros(
-            (tokens * num_splits, heads, d_v), dtype=torch.bfloat16, device=device
-        )
-        plse = torch.zeros(
-            (tokens * num_splits, heads), dtype=torch.float32, device=device
-        )
-        dsa_cuda._merge_sparse_splits(
-            po,
-            plse,
-            split_empty,
-            tokens=tokens,
-            actual_heads=heads,
-            num_splits=num_splits,
-            out=None,
-            return_lse=True,
-        )
 
-    # Warm once before asserting zero recompilations across num_splits in 2..16
-    # and div16 / non-div16 / 1 runtime counts.
-    _run_once(tokens=4, kv_len=4096, num_splits=2)
+    _run_once(tokens=4, kv_len=4096)
     with assert_no_triton_compile(
         dsa_cuda._mask_sparse_slots_and_empty_kernel,
         dsa_cuda._mask_empty_sparse_rows_kernel,
-        dsa_cuda._split_mask_sparse_slots_kernel,
-        dsa_cuda._merge_sparse_splits_kernel,
     ):
-        for tokens, kv_len, num_splits in (
-            (1, 1, 2),
-            (3, 64, 3),
-            (5, 1025, 4),
-            (7, 4097, 6),
-            (12, 8192, 8),
-            (16, 16385, 11),
-            (24, 65537, 16),
+        for tokens, kv_len in (
+            (1, 1),
+            (3, 64),
+            (5, 1025),
+            (7, 4097),
+            (12, 8192),
+            (16, 16385),
+            (24, 65537),
         ):
-            _run_once(tokens=tokens, kv_len=kv_len, num_splits=num_splits)
+            _run_once(tokens=tokens, kv_len=kv_len)

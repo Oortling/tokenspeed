@@ -38,6 +38,8 @@ lengths.
 
 from __future__ import annotations
 
+import math
+
 import torch
 from tokenspeed_kernel._optional import has_optional_package
 from tokenspeed_kernel._triton import tl, triton
@@ -394,186 +396,29 @@ def _mask_empty_sparse_rows_kernel(
                 )
 
 
-@triton.jit(do_not_specialize=["kv_len", "topk", "chunk_topk", "num_splits"])
-def _split_mask_sparse_slots_kernel(
-    slots_in_ptr,
-    lengths_ptr,
-    slots_out_ptr,
-    split_lens_out_ptr,
-    split_empty_out_ptr,
-    kv_len,
-    topk,
-    chunk_topk,
-    num_splits,
-    HAS_LENGTHS: tl.constexpr,
-    BLOCK_K: tl.constexpr,
-):
-    pid = tl.program_id(0).to(tl.int64)
-    row = pid // num_splits
-    split = (pid % num_splits).to(tl.int32)
-    if HAS_LENGTHS:
-        vlen = tl.load(lengths_ptr + row).to(tl.int32)
-        vlen = tl.minimum(tl.maximum(vlen, 0), topk)
-    else:
-        vlen = topk
-    # Partition [0, vlen) evenly across num_splits in 64-slot blocks (SM90
-    # FlashMLA B_TOPK=64). Because vlen <= topk and chunk_topk is a 128-aligned
-    # ceiling of max_split_len(topk, num_splits), split_len <= chunk_topk holds
-    # for both power-of-2 and non-power-of-2 num_splits.
-    split_len = tl.cdiv(tl.cdiv(vlen, num_splits), 64) * 64
-    src_start = split * split_len
-    my_len = tl.maximum(tl.minimum(vlen - src_start, split_len), 0)
-    tl.store(split_lens_out_ptr + pid, my_len)
-
-    in_base = slots_in_ptr + row * topk
-    out_base = slots_out_ptr + pid * chunk_topk
-    valid_count = tl.zeros((), dtype=tl.int32)
-    for start in range(0, chunk_topk, BLOCK_K):
-        cols = start + tl.arange(0, BLOCK_K)
-        in_chunk = cols < chunk_topk
-        keep = in_chunk & (cols < my_len)
-        src_cols = src_start + cols
-        vals = tl.load(in_base + src_cols, mask=keep, other=-1)
-        masked = tl.where(keep, vals, -1)
-        tl.store(out_base + cols, masked, mask=in_chunk)
-        valid = keep & (vals >= 0) & (vals < kv_len)
-        valid_count += tl.sum(valid.to(tl.int32), axis=0)
-    tl.store(split_empty_out_ptr + pid, (valid_count == 0).to(tl.uint8))
-
-
-@triton.jit(
-    do_not_specialize=[
-        "stride_po_row",
-        "stride_po_head",
-        "stride_plse_row",
-        "stride_plse_head",
-        "stride_out_row",
-        "stride_out_head",
-        "actual_heads",
-        "d_v",
-        "num_splits",
-    ]
-)
-def _merge_sparse_splits_kernel(
-    partial_out_ptr,
-    partial_lse_ptr,
-    split_empty_ptr,
-    out_ptr,
-    lse_out_ptr,
-    stride_po_row,
-    stride_po_head,
-    stride_plse_row,
-    stride_plse_head,
-    stride_out_row,
-    stride_out_head,
-    actual_heads,
-    d_v,
-    num_splits,
-    NUM_SPLITS_PAD: tl.constexpr,
-    RETURN_LSE: tl.constexpr,
-    BLOCK_D: tl.constexpr,
-):
-    pid = tl.program_id(0).to(tl.int64)
-    token = pid // actual_heads
-    head = pid % actual_heads
-    d_block = tl.program_id(1)
-    dims = d_block * BLOCK_D + tl.arange(0, BLOCK_D)
-    d_mask = dims < d_v
-
-    splits = tl.arange(0, NUM_SPLITS_PAD)
-    in_split = splits < num_splits
-    split_rows = token * num_splits + splits.to(tl.int64)
-    is_empty = tl.load(split_empty_ptr + split_rows, mask=in_split, other=1) != 0
-    plse_base = partial_lse_ptr + head * stride_plse_head
-    lse = tl.load(
-        plse_base + split_rows * stride_plse_row,
-        mask=in_split,
-        other=-float("inf"),
-    )
-    # Empty splits (and FlashMLA's +inf no-valid-tokens sentinel) carry -inf.
-    valid_split = in_split & (~is_empty) & (lse < float("inf"))
-    lse = tl.where(valid_split, lse, -float("inf"))
-    max_lse = tl.max(lse, axis=0)
-    has_any = max_lse > -float("inf")
-    safe_max = tl.where(has_any, max_lse, 0.0)
-    weights = tl.where(valid_split, tl.exp(lse - safe_max), 0.0)
-    total = tl.sum(weights, axis=0)
-
-    po_base = partial_out_ptr + head * stride_po_head
-    partial = tl.load(
-        po_base + split_rows[:, None] * stride_po_row + dims[None, :],
-        mask=in_split[:, None] & d_mask[None, :],
-        other=0.0,
-    ).to(tl.float32)
-    # Zero invalid partials before scaling so NaN in an empty split cannot leak.
-    partial = tl.where(valid_split[:, None], partial, 0.0)
-    merged = tl.sum(partial * weights[:, None], axis=0)
-    inv_total = tl.where(total > 0.0, 1.0 / total, 0.0)
-    out_vals = (merged * inv_total).to(out_ptr.dtype.element_ty)
-    out_base = out_ptr + token * stride_out_row + head * stride_out_head
-    tl.store(
-        out_base + dims,
-        out_vals,
-        mask=d_mask,
-    )
-
-    if RETURN_LSE:
-        if d_block == 0:
-            neg_inf = tl.full((), -float("inf"), tl.float32)
-            final_lse = tl.where(total > 0.0, safe_max + tl.log(total), neg_inf).to(
-                tl.float32
-            )
-            tl.store(lse_out_ptr + token * actual_heads + head, final_lse)
-
-
-def _bf16_sparse_max_split_len(topk: int, num_splits: int) -> int:
-    """Maximum 64-aligned KV slots per split for ``vlen <= topk``."""
-    return (((topk + num_splits - 1) // num_splits + 63) // 64) * 64
-
-
-def _bf16_sparse_split_chunk_topk(topk: int, num_splits: int) -> int:
-    """128-aligned ``indices`` width covering every split of ``topk``."""
-    max_split_len = _bf16_sparse_max_split_len(topk, num_splits)
-    return ((max_split_len + 127) // 128) * 128
-
-
-def _choose_bf16_sparse_decode_splits(
+def _prefer_triton_bf16_sparse_decode(
     *,
     tokens: int,
-    padded_heads: int,
+    actual_heads: int,
     topk: int,
-) -> int:
-    """Choose a single-wave KV split count for SM90 ``flash_mla_sparse_fwd`` decode.
+) -> bool:
+    """Whether ``triton_dsa_decode`` beats single-pass SM90 ``flash_mla_sparse_fwd``.
 
-    SM90 ``flash_mla_sparse_fwd`` launches ``tokens * (padded_heads // 64)``
-    CTAs without internal split-KV, asserts ``topk % 128 == 0``, and steps its
-    dual-warpgroup WGMMA main loop by ``2 * B_TOPK = 128`` slots per iteration.
-    Picking the smallest integer ``s`` fitting in one wave
-    (``s * base_ctas <= sm_count``) that minimizes the 128-aligned per-CTA work
-    ``_bf16_sparse_split_chunk_topk(topk, s)`` captures genuine WGMMA iteration
-    reductions (e.g. ``s=3`` at 24 tokens and ``s=6`` at 12 tokens on 78-SM H20)
-    without inflating split counts that leave the WGMMA iteration count
-    unchanged (e.g. ``s=11`` vs ``s=8`` at 6 tokens, or ``s=5`` vs ``s=4`` at
-    14-15 tokens). Each split invokes ``flash_mla_sparse_fwd``, which returns
-    BF16 split partials and FP32 log-sum-exp values that
-    ``_merge_sparse_splits`` combines in FP32 before casting back to BF16;
-    ``batch_invariant`` callers do not select this kernel.
+    Single-pass ``flash_mla_sparse_fwd`` keeps FP32 accumulation until the final
+    BF16 store, but has no internal split-KV and launches only
+    ``tokens * ceil(actual_heads / 64)`` CTAs. When the grid is small enough
+    that ``triton_dsa_decode`` splits the KV dimension across at least two
+    FP32-partial programs per (token, 16-head block)
+    (``tokens * ceil(actual_heads / 16) <= sm_count`` and ``topk >= 64``, e.g.
+    ``tokens <= 19`` for 64 heads or ``tokens <= 9`` for 128 heads on 78-SM
+    H20), Triton fills the SMs faster while preserving FP32 accumulation across
+    all splits; larger grids run single-pass ``flash_mla_sparse_fwd``.
     """
-    if tokens <= 0 or topk < 256 or topk % 128 != 0:
-        return 1
-    base_ctas = tokens * max(padded_heads // 64, 1)
+    if tokens <= 0 or actual_heads <= 0 or topk < 64:
+        return False
+    triton_head_blocks = (actual_heads + 15) // 16
     sm_count = max(int(current_platform().sm_count), 1)
-    max_splits = min(sm_count // max(base_ctas, 1), topk // 128, 16)
-    if max_splits <= 1:
-        return 1
-    best_splits = 1
-    best_chunk = topk
-    for s in range(2, max_splits + 1):
-        chunk_topk = _bf16_sparse_split_chunk_topk(topk, s)
-        if chunk_topk < best_chunk:
-            best_chunk = chunk_topk
-            best_splits = s
-    return best_splits
+    return tokens * triton_head_blocks <= sm_count
 
 
 def _mask_sparse_slots_with_empty(
@@ -645,173 +490,6 @@ def _mask_sparse_slots(
     return masked
 
 
-def _split_mask_sparse_slots(
-    slots: torch.Tensor,
-    lengths: torch.Tensor | None,
-    *,
-    num_splits: int,
-    kv_len: int,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Partition each row's live slots evenly into ``num_splits`` 128-aligned chunks."""
-    if slots.dtype != torch.int32 or not slots.is_contiguous():
-        slots = slots.to(torch.int32).contiguous()
-    tokens, topk = slots.shape
-    chunk_topk = _bf16_sparse_split_chunk_topk(topk, num_splits)
-    lengths_i32 = (
-        None if lengths is None else lengths.reshape(-1).to(torch.int32).contiguous()
-    )
-    if slots.is_cuda:
-        has_lengths = lengths_i32 is not None
-        split_slots = torch.empty(
-            (tokens * num_splits, chunk_topk),
-            device=slots.device,
-            dtype=torch.int32,
-        )
-        split_lens = torch.empty(
-            (tokens * num_splits,), device=slots.device, dtype=torch.int32
-        )
-        split_empty = torch.empty(
-            (tokens * num_splits,), device=slots.device, dtype=torch.uint8
-        )
-        if tokens > 0:
-            _split_mask_sparse_slots_kernel[(tokens * num_splits,)](
-                slots,
-                lengths_i32 if has_lengths else slots,
-                split_slots,
-                split_lens,
-                split_empty,
-                int(kv_len),
-                topk,
-                chunk_topk,
-                int(num_splits),
-                HAS_LENGTHS=has_lengths,
-                BLOCK_K=128,
-            )
-        return split_slots, split_lens, split_empty
-
-    split_slots = torch.full(
-        (tokens, num_splits, chunk_topk), -1, device=slots.device, dtype=torch.int32
-    )
-    split_lens = torch.zeros(
-        (tokens, num_splits), device=slots.device, dtype=torch.int32
-    )
-    split_empty = torch.ones(
-        (tokens, num_splits), device=slots.device, dtype=torch.uint8
-    )
-    for row in range(tokens):
-        vlen = topk if lengths_i32 is None else int(lengths_i32[row].clamp(0, topk))
-        split_len = (((vlen + num_splits - 1) // num_splits) + 63) // 64 * 64
-        for s in range(num_splits):
-            start = s * split_len
-            my_len = max(min(vlen - start, split_len), 0)
-            split_lens[row, s] = my_len
-            if my_len > 0:
-                chunk = slots[row, start : start + my_len]
-                split_slots[row, s, :my_len] = chunk
-                has_valid = bool(((chunk >= 0) & (chunk < int(kv_len))).any())
-                split_empty[row, s] = 0 if has_valid else 1
-    return (
-        split_slots.reshape(tokens * num_splits, chunk_topk),
-        split_lens.reshape(tokens * num_splits),
-        split_empty.reshape(tokens * num_splits),
-    )
-
-
-def _merge_sparse_splits(
-    partial_out: torch.Tensor,
-    partial_lse: torch.Tensor,
-    split_empty: torch.Tensor,
-    *,
-    tokens: int,
-    actual_heads: int,
-    num_splits: int,
-    out: torch.Tensor | None,
-    return_lse: bool,
-) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-    """Combine split-KV BF16 partials and natural-log FP32 LSEs in FP32.
-
-    ``flash_mla_sparse_fwd`` writes BF16 per-split outputs (upstream exposes no
-    FP32 partial output mode), so each split is rounded to BF16 before this
-    FP32 log-sum-exp reduction and final cast back to ``partial_out.dtype``.
-    """
-    d_v = partial_out.shape[-1]
-    direct_out = (
-        out is not None
-        and out.ndim == 3
-        and out.shape == (tokens, actual_heads, d_v)
-        and out.dtype == partial_out.dtype
-        and out.device == partial_out.device
-        and out.is_contiguous()
-    )
-    result = (
-        out
-        if direct_out
-        else torch.empty(
-            (tokens, actual_heads, d_v),
-            device=partial_out.device,
-            dtype=partial_out.dtype,
-        )
-    )
-    lse_out = (
-        torch.empty(
-            (tokens, actual_heads),
-            device=partial_lse.device,
-            dtype=torch.float32,
-        )
-        if return_lse
-        else None
-    )
-    if partial_out.is_cuda and tokens > 0 and actual_heads > 0:
-        block_d = triton.next_power_of_2(min(d_v, 128))
-        num_splits_pad = 16 if num_splits <= 16 else triton.next_power_of_2(num_splits)
-        _merge_sparse_splits_kernel[(tokens * actual_heads, triton.cdiv(d_v, block_d))](
-            partial_out,
-            partial_lse,
-            split_empty,
-            result,
-            lse_out if return_lse else partial_lse,
-            partial_out.stride(0),
-            partial_out.stride(1),
-            partial_lse.stride(0),
-            partial_lse.stride(1),
-            result.stride(0),
-            result.stride(1),
-            actual_heads,
-            d_v,
-            int(num_splits),
-            NUM_SPLITS_PAD=num_splits_pad,
-            RETURN_LSE=return_lse,
-            BLOCK_D=block_d,
-            num_warps=4,
-        )
-    elif tokens > 0 and actual_heads > 0:
-        po = partial_out[:, :actual_heads, :].reshape(
-            tokens, num_splits, actual_heads, d_v
-        )
-        plse = partial_lse[:, :actual_heads].reshape(tokens, num_splits, actual_heads)
-        empty = split_empty.reshape(tokens, num_splits, 1) != 0
-        valid = (~empty) & (plse < float("inf"))
-        masked_lse = torch.where(valid, plse, -float("inf"))
-        max_lse = masked_lse.max(dim=1).values
-        has_any = max_lse > -float("inf")
-        safe_max = torch.where(has_any, max_lse, 0.0)
-        weights = torch.where(valid, torch.exp(masked_lse - safe_max.unsqueeze(1)), 0.0)
-        total = weights.sum(dim=1)
-        safe_po = torch.where(valid.unsqueeze(-1), po.float(), 0.0)
-        merged = (safe_po * weights.unsqueeze(-1)).sum(dim=1)
-        inv_total = torch.where(total > 0.0, 1.0 / total, 0.0)
-        result.copy_((merged * inv_total.unsqueeze(-1)).to(result.dtype))
-        if lse_out is not None:
-            lse_out.copy_(
-                torch.where(total > 0.0, safe_max + torch.log(total), -float("inf"))
-            )
-
-    if out is not None and not direct_out:
-        out.copy_(result.reshape(out.shape))
-        result = out
-    return (result, lse_out) if return_lse else result
-
-
 def _finish_sparse_attention(
     result: torch.Tensor,
     lse: torch.Tensor,
@@ -871,7 +549,6 @@ def _run_flashmla_sparse_bf16(
     k_scale: float,
     return_lse: bool,
     out: torch.Tensor | None,
-    allow_split_kv: bool,
     op_label: str,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     if kv_cache is None:
@@ -899,44 +576,6 @@ def _run_flashmla_sparse_bf16(
     slots_in = topk_slots.reshape(tokens, -1)
     if slots_in.dtype != torch.int32 or not slots_in.is_contiguous():
         slots_in = slots_in.to(torch.int32).contiguous()
-    num_splits = (
-        _choose_bf16_sparse_decode_splits(
-            tokens=tokens,
-            padded_heads=q_kernel.shape[1],
-            topk=slots_in.shape[-1],
-        )
-        if allow_split_kv
-        else 1
-    )
-    if num_splits > 1:
-        split_slots, split_lens, split_empty = _split_mask_sparse_slots(
-            slots_in, topk_lens, num_splits=num_splits, kv_len=kv.shape[0]
-        )
-        padded_heads = q_kernel.shape[1]
-        q_split = (
-            q_kernel.unsqueeze(1)
-            .expand(tokens, num_splits, padded_heads, q_kernel.shape[-1])
-            .contiguous()
-            .view(tokens * num_splits, padded_heads, q_kernel.shape[-1])
-        )
-        partial_out, _, partial_lse = flash_mla_sparse_fwd(
-            q=q_split,
-            kv=kv,
-            indices=split_slots.unsqueeze(1),
-            sm_scale=float(softmax_scale) * float(k_scale),
-            d_v=int(kv_lora_rank),
-            topk_length=split_lens,
-        )
-        return _merge_sparse_splits(
-            partial_out,
-            partial_lse,
-            split_empty,
-            tokens=tokens,
-            actual_heads=actual_heads,
-            num_splits=num_splits,
-            out=out,
-            return_lse=return_lse,
-        )
 
     slots, empty, topk_length = _mask_sparse_slots_with_empty(
         slots_in, topk_lens, kv_len=kv.shape[0]
@@ -1092,8 +731,21 @@ if _HAS_FLASH_MLA:
         enable_pdl: bool,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         del sparse_kv_cache
-        if kv_cache is not None and not _can_use_flashmla_bf16_decode(
-            q, kv_cache, page_size
+        if kv_cache is None:
+            raise RuntimeError("FlashMLA BF16 sparse decode requires kv_cache")
+        if logit_cap != 0.0:
+            raise RuntimeError("FlashMLA BF16 sparse decode does not support logit_cap")
+        tokens = math.prod(q.shape[:-2])
+        actual_heads = q.shape[-2]
+        slots_2d = topk_slots.reshape(tokens, topk_slots.shape[-1])
+        lens_1d = None if topk_lens is None else topk_lens.reshape(tokens)
+        if tokens > 0 and (
+            not _can_use_flashmla_bf16_decode(q, kv_cache, page_size)
+            or _prefer_triton_bf16_sparse_decode(
+                tokens=tokens,
+                actual_heads=actual_heads,
+                topk=slots_2d.shape[-1],
+            )
         ):
             from tokenspeed_kernel.ops.attention.dsa.triton import triton_dsa_decode
 
@@ -1101,8 +753,8 @@ if _HAS_FLASH_MLA:
                 q=q,
                 kv_cache=kv_cache,
                 sparse_kv_cache=None,
-                topk_slots=topk_slots,
-                topk_lens=topk_lens,
+                topk_slots=slots_2d,
+                topk_lens=lens_1d,
                 max_seqlen_k=max_seqlen_k,
                 qk_nope_head_dim=qk_nope_head_dim,
                 kv_lora_rank=kv_lora_rank,
@@ -1129,7 +781,6 @@ if _HAS_FLASH_MLA:
             k_scale=k_scale,
             return_lse=return_lse,
             out=out,
-            allow_split_kv=True,
             op_label="BF16 sparse decode",
         )
 
@@ -1202,6 +853,5 @@ if _HAS_FLASH_MLA:
             k_scale=k_scale,
             return_lse=return_lse,
             out=out,
-            allow_split_kv=False,
             op_label="sparse prefill",
         )

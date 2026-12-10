@@ -32,18 +32,46 @@ def _round_up(x: int, m: int) -> int:
     return (x + m - 1) // m * m
 
 
-@functools.cache
-def _load_silu_fuse_block_quant_module():
+_SILU_FUSE_BLOCK_QUANT_MIN_ABI_VERSION = 2
+
+
+def _load_silu_fuse_block_quant_module_from_path(so_path: Path):
     import tvm_ffi
 
-    objs_dir = Path(__file__).parent / "objs" / "silu_fuse_block_quant"
-    so_path = objs_dir / "silu_fuse_block_quant.so"
     if not so_path.exists():
         raise RuntimeError(
             f"tokenspeed_kernel silu_fuse_block_quant library not found at {so_path}. "
             "Run: pip install -e tokenspeed_kernel/python/"
         )
-    return tvm_ffi.load_module(str(so_path))
+    mod = tvm_ffi.load_module(str(so_path))
+    abi_fn = getattr(mod, "silu_and_mul_fused_block_quant_abi_version", None)
+    abi_version: Optional[int] = None
+    if callable(abi_fn):
+        raw_abi = abi_fn()
+        if not isinstance(raw_abi, bool):
+            try:
+                abi_version = int(raw_abi)
+            except (TypeError, ValueError):
+                abi_version = None
+    if abi_version is None or abi_version < _SILU_FUSE_BLOCK_QUANT_MIN_ABI_VERSION:
+        found = (
+            "missing silu_and_mul_fused_block_quant_abi_version"
+            if abi_version is None
+            else f"v{abi_version}"
+        )
+        raise RuntimeError(
+            f"Stale tokenspeed_kernel silu_fuse_block_quant library at {so_path}: "
+            f"found ABI {found}, required >= v{_SILU_FUSE_BLOCK_QUANT_MIN_ABI_VERSION}. "
+            "Rebuild tokenspeed_kernel (e.g. pip install -e tokenspeed-kernel/python/)."
+        )
+    return mod
+
+
+@functools.cache
+def _load_silu_fuse_block_quant_module():
+    objs_dir = Path(__file__).parent / "objs" / "silu_fuse_block_quant"
+    so_path = objs_dir / "silu_fuse_block_quant.so"
+    return _load_silu_fuse_block_quant_module_from_path(so_path)
 
 
 def silu_and_mul_fuse_block_quant(

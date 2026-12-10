@@ -22,11 +22,20 @@
 
 from __future__ import annotations
 
+import sys
+import types
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
 import pytest
 import torch
 from tokenspeed_kernel.numerics.torch.quantization import dequantize_fp8_groups
 from tokenspeed_kernel.platform import current_platform
-from tokenspeed_kernel.thirdparty.cuda import silu_and_mul_fuse_block_quant
+from tokenspeed_kernel.thirdparty.cuda import (
+    activation as cuda_activation,
+    silu_and_mul_fuse_block_quant,
+)
 
 _BLOCK = 128
 _FP8_E4M3_MAX = 448.0
@@ -323,3 +332,87 @@ def test_ep_masked_silu_block_quant_is_deterministic_across_repeats() -> None:
         )
         assert torch.equal(out.view(torch.uint8), ref_out.view(torch.uint8))
         assert torch.equal(scale, ref_scale)
+
+
+def test_load_silu_fuse_block_quant_module_enforces_abi_version(
+    tmp_path: Path,
+) -> None:
+    fake_pkg_dir = tmp_path / "cuda"
+    so_path = (
+        fake_pkg_dir / "objs" / "silu_fuse_block_quant" / "silu_fuse_block_quant.so"
+    )
+    so_path.parent.mkdir(parents=True, exist_ok=True)
+    fake_activation_file = fake_pkg_dir / "activation.py"
+
+    loaded_mods: list[object] = []
+    fake_tvm_ffi = types.ModuleType("tvm_ffi")
+
+    def fake_load_module(path: str):
+        assert path == str(so_path)
+        return loaded_mods[-1]
+
+    fake_tvm_ffi.load_module = fake_load_module  # type: ignore[attr-defined]
+
+    cuda_activation._load_silu_fuse_block_quant_module.cache_clear()
+    try:
+        with (
+            mock.patch.dict(sys.modules, {"tvm_ffi": fake_tvm_ffi}),
+            mock.patch.object(cuda_activation, "__file__", str(fake_activation_file)),
+        ):
+            # Missing .so raises a clear build instruction.
+            with pytest.raises(RuntimeError, match="not found"):
+                cuda_activation._load_silu_fuse_block_quant_module()
+
+            so_path.write_bytes(b"placeholder")
+
+            # Stale v1 .so missing silu_and_mul_fused_block_quant_abi_version fails fast.
+            loaded_mods.append(
+                SimpleNamespace(silu_and_mul_fused_block_quant_ep=lambda *a: None)
+            )
+            with pytest.raises(RuntimeError, match="Rebuild tokenspeed_kernel") as exc:
+                cuda_activation._load_silu_fuse_block_quant_module()
+            assert str(so_path) in str(exc.value)
+            assert "missing silu_and_mul_fused_block_quant_abi_version" in str(
+                exc.value
+            )
+
+            # Older explicit ABI version (v1 < v2) also fails fast and is not cached.
+            loaded_mods.append(
+                SimpleNamespace(silu_and_mul_fused_block_quant_abi_version=lambda: 1)
+            )
+            with pytest.raises(RuntimeError, match="Rebuild tokenspeed_kernel") as exc:
+                cuda_activation._load_silu_fuse_block_quant_module()
+            assert str(so_path) in str(exc.value)
+            assert "found ABI v1" in str(exc.value)
+
+            # Current ABI version (v2) succeeds and is cached.
+            v2_mod = SimpleNamespace(
+                silu_and_mul_fused_block_quant_abi_version=lambda: (
+                    cuda_activation._SILU_FUSE_BLOCK_QUANT_MIN_ABI_VERSION
+                )
+            )
+            loaded_mods.append(v2_mod)
+            assert cuda_activation._load_silu_fuse_block_quant_module() is v2_mod
+            # Cached return does not reload even if loaded_mods changes.
+            loaded_mods.append(SimpleNamespace())
+            assert cuda_activation._load_silu_fuse_block_quant_module() is v2_mod
+
+            # Future ABI version (v3 >= v2) is also accepted cleanly.
+            cuda_activation._load_silu_fuse_block_quant_module.cache_clear()
+            v3_mod = SimpleNamespace(
+                silu_and_mul_fused_block_quant_abi_version=lambda: (
+                    cuda_activation._SILU_FUSE_BLOCK_QUANT_MIN_ABI_VERSION + 1
+                )
+            )
+            loaded_mods.append(v3_mod)
+            assert cuda_activation._load_silu_fuse_block_quant_module() is v3_mod
+    finally:
+        cuda_activation._load_silu_fuse_block_quant_module.cache_clear()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_silu_fuse_block_quant_loaded_module_exposes_supported_abi_version() -> None:
+    mod = cuda_activation._load_silu_fuse_block_quant_module()
+    abi = mod.silu_and_mul_fused_block_quant_abi_version()
+    assert isinstance(abi, int) and not isinstance(abi, bool)
+    assert abi >= cuda_activation._SILU_FUSE_BLOCK_QUANT_MIN_ABI_VERSION

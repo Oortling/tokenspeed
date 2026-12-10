@@ -77,4 +77,9 @@ void silu_and_mul_fused_block_quant_ep(TensorView out, TensorView scale_out, Ten
   });
 }
 
+int64_t silu_and_mul_fused_block_quant_abi_version() {
+  return 2;
+}
+
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(silu_and_mul_fused_block_quant_ep, silu_and_mul_fused_block_quant_ep);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(silu_and_mul_fused_block_quant_abi_version, silu_and_mul_fused_block_quant_abi_version);

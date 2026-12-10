@@ -73,3 +73,53 @@ def test_deepep_mode_enabled_legs(
 ) -> None:
     assert mode.enable_normal() is normal
     assert mode.enable_low_latency() is low_latency
+
+
+@pytest.mark.parametrize("attn_dp_size", [1, 8])
+@pytest.mark.parametrize(
+    "max_tokens,expected",
+    [
+        (0, True),
+        (16, True),
+        (17, False),
+    ],
+)
+def test_auto_mode_falls_back_to_normal_above_low_latency_capacity(
+    monkeypatch: pytest.MonkeyPatch,
+    attn_dp_size: int,
+    max_tokens: int,
+    expected: bool,
+) -> None:
+    """Under DeepEPMode.AUTO, decode forwards exceeding per-GPU capacity use normal legs."""
+    from tokenspeed.runtime.layers.moe import utils as moe_utils
+    from tokenspeed.runtime.utils.env import global_server_args_dict
+
+    monkeypatch.setattr(moe_utils, "get_deepep_mode", lambda: DeepEPMode.AUTO)
+    monkeypatch.setitem(
+        global_server_args_dict, "low_latency_max_num_tokens_per_gpu", 16
+    )
+    ctx = _ctx(ForwardMode.DECODE, all_decode_or_idle=True)
+    assert use_deepep_low_latency(ctx, attn_dp_size, max_tokens) is expected
+
+
+def test_pinned_modes_ignore_capacity_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pinned LOW_LATENCY and NORMAL modes keep their fixed leg regardless of token count."""
+    from tokenspeed.runtime.layers.moe import utils as moe_utils
+    from tokenspeed.runtime.utils.env import global_server_args_dict
+
+    monkeypatch.setitem(
+        global_server_args_dict, "low_latency_max_num_tokens_per_gpu", 16
+    )
+    ctx = _ctx(ForwardMode.DECODE, all_decode_or_idle=True)
+
+    monkeypatch.setattr(moe_utils, "get_deepep_mode", lambda: DeepEPMode.LOW_LATENCY)
+    assert (
+        use_deepep_low_latency(ctx, attn_dp_size=8, max_num_tokens_per_gpu=17) is True
+    )
+
+    monkeypatch.setattr(moe_utils, "get_deepep_mode", lambda: DeepEPMode.NORMAL)
+    assert (
+        use_deepep_low_latency(ctx, attn_dp_size=8, max_num_tokens_per_gpu=1) is False
+    )

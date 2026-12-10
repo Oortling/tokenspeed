@@ -1515,3 +1515,39 @@ def test_flashinfer_cutlass_sm90_moe_backend_wiring_and_bitwise_rejection(
             )
     finally:
         Platform._instance = prev_platform
+
+
+def test_glm_moe_deepep_auto_falls_back_to_normal_when_peer_exceeds_ll_capacity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """DP8 all-decode forward falls back to normal legs when any rank exceeds LL capacity."""
+    _set_moe_globals(
+        monkeypatch,
+        all2all=All2AllBackend.DEEPEP,
+        moe=MoeBackend.DEEP_GEMM,
+        deepep_mode=DeepEPMode.AUTO,
+    )
+    _patch_glm_moe_stubs(monkeypatch)
+    monkeypatch.setitem(
+        global_server_args_dict, "low_latency_max_num_tokens_per_gpu", 16
+    )
+
+    mapping = Mapping(
+        rank=0, world_size=8, attn_tp_size=1, attn_dp_size=8, moe_ep_size=8
+    )
+    moe = GlmMoeDsaMoE(
+        config=_tiny_glm_config(),
+        mapping=mapping,
+        quant_config=_FakeFp8BlockQuantConfig(),
+        layer_index=3,
+        prefix="model.layers.3.mlp",
+    )
+    # Local rank only has 2 tokens, while a peer rank has 17 (> capacity 16).
+    x = torch.randn((2, 32), dtype=torch.bfloat16)
+    ctx = _fake_ctx(forward_mode=ForwardMode.DECODE, all_decode_or_idle=True)
+
+    moe.forward_deepep(x, num_global_tokens=30, max_num_tokens_per_gpu=16, ctx=ctx)
+    assert moe.experts.calls[-1]["low_latency"] is True
+
+    moe.forward_deepep(x, num_global_tokens=31, max_num_tokens_per_gpu=17, ctx=ctx)
+    assert moe.experts.calls[-1]["low_latency"] is False

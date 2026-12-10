@@ -240,7 +240,7 @@ class KimiLinearMoEDeepEP(nn.Module):
             num_global_tokens=num_global_tokens,
             max_num_tokens_per_gpu=max_num_tokens_per_gpu,
             do_finalize=True,
-            low_latency=use_deepep_low_latency(ctx, tp.dp_size),
+            low_latency=use_deepep_low_latency(ctx, tp.dp_size, max_num_tokens_per_gpu),
             overlap_fn=compute_shared,
         )
         if shared is None:

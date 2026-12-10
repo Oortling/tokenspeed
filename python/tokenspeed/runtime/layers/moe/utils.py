@@ -171,24 +171,40 @@ class DeepEPMode(Enum):
         return self == DeepEPMode.AUTO
 
 
-def use_deepep_low_latency(ctx: ForwardContext, attn_dp_size: int) -> bool:
+def use_deepep_low_latency(
+    ctx: ForwardContext,
+    attn_dp_size: int,
+    max_num_tokens_per_gpu: int | None = None,
+    *,
+    low_latency_max_num_tokens_per_gpu: int | None = None,
+) -> bool:
     """Whether this forward should take DeepEP's low-latency legs.
 
     The low-latency dispatch is bounded by a preallocated per-GPU capacity
     (``--low-latency-max-num-tokens-per-gpu``), so only decode-shaped forwards
-    fit; extend-shaped ones need the normal legs. The two are separate
+    whose per-GPU token count fits within that capacity can use it; extend-shaped
+    or over-capacity forwards need the normal legs. The two are separate
     collectives, so every rank of the EP group must reach the same answer.
 
     Without DP attention the whole EP group forwards one batch, so the local
     ``forward_mode`` already is that shared answer. With DP attention each rank
     has its own batch and its own mode, and the only agreed-upon value is the
     replicated ``all_decode_or_idle`` flag -- so a single extending rank moves
-    the entire group onto the normal legs.
+    the entire group onto the normal legs. Likewise, ``max_num_tokens_per_gpu``
+    must be the EP-group-consistent maximum across ranks (as returned by
+    ``CommManager.get_num_tokens``) so every rank falls back to normal mode
+    together when any rank exceeds the low-latency buffer capacity.
 
     Args:
         ctx: Forward context for the current forward.
         attn_dp_size: Attention data-parallel degree, i.e. whether per-rank
             forward modes can diverge at all.
+        max_num_tokens_per_gpu: Optional EP-group-consistent maximum tokens per
+            GPU for this forward. Under ``DeepEPMode.AUTO``, forwards exceeding
+            the configured low-latency capacity fall back to the normal legs.
+        low_latency_max_num_tokens_per_gpu: Optional explicit per-GPU
+            low-latency capacity override. Defaults to
+            ``global_server_args_dict["low_latency_max_num_tokens_per_gpu"]``.
 
     Returns:
         True for the low-latency legs, False for the normal legs.
@@ -200,9 +216,22 @@ def use_deepep_low_latency(ctx: ForwardContext, attn_dp_size: int) -> bool:
         return True
     if mode is DeepEPMode.NORMAL:
         return False
-    if attn_dp_size > 1:
-        return ctx.all_decode_or_idle
-    return ctx.forward_mode is not None and ctx.forward_mode.is_decode_or_idle()
+    is_decode = (
+        ctx.all_decode_or_idle
+        if attn_dp_size > 1
+        else (ctx.forward_mode is not None and ctx.forward_mode.is_decode_or_idle())
+    )
+    if not is_decode:
+        return False
+    if max_num_tokens_per_gpu is None:
+        return True
+    if low_latency_max_num_tokens_per_gpu is None:
+        from tokenspeed.runtime.utils.env import global_server_args_dict
+
+        low_latency_max_num_tokens_per_gpu = global_server_args_dict[
+            "low_latency_max_num_tokens_per_gpu"
+        ]
+    return max_num_tokens_per_gpu <= low_latency_max_num_tokens_per_gpu
 
 
 ALL2ALL_BACKEND: All2AllBackend | None = None

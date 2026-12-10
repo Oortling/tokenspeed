@@ -134,7 +134,13 @@ def test_deepep_routes_unique_rows_and_joins_attention_tp(
 
     monkeypatch.setattr(deep, "token_all_gather", gather)
     monkeypatch.setattr(deep, "all_reduce", reduce)
-    monkeypatch.setattr(deep, "use_deepep_low_latency", lambda ctx, dp: True)
+    seen_low_latency_args: list[tuple] = []
+
+    def fake_use_low_latency(ctx_arg, dp_arg, max_tokens_arg=None):
+        seen_low_latency_args.append((ctx_arg, dp_arg, max_tokens_arg))
+        return True
+
+    monkeypatch.setattr(deep, "use_deepep_low_latency", fake_use_low_latency)
     layer = SimpleNamespace(
         mapping=SimpleNamespace(
             attn=SimpleNamespace(tp_size=2, tp_rank=rank, tp_group=(4, 5), dp_size=4)
@@ -167,6 +173,7 @@ def test_deepep_routes_unique_rows_and_joins_attention_tp(
         prefix_is_sharded=False,
     )
     assert events == ["dispatch", "combine"]
+    assert seen_low_latency_args == [(ctx, 4, num_tokens)]
     torch.testing.assert_close(output, prefix + hidden * 6 + full_routed * 5)
 
 

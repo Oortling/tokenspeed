@@ -603,7 +603,9 @@ class Qwen3_5MoeSparseMoeBlock(nn.Module):
             topk_output=topk_output,
             num_global_tokens=num_global_tokens,
             max_num_tokens_per_gpu=max_num_tokens_per_gpu,
-            low_latency=use_deepep_low_latency(ctx, self.mapping.attn.dp_size),
+            low_latency=use_deepep_low_latency(
+                ctx, self.mapping.attn.dp_size, max_num_tokens_per_gpu
+            ),
             overlap_fn=overlap_fn,
         )
 
